@@ -1,5 +1,7 @@
 # zcfm
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595755.svg)](https://doi.org/10.5281/zenodo.25595755)
+
 Pure-Zig 0.17.1 inference suite for **8 Chemical Foundation Models (CFMs)** and **2 built-in property/ADMET predictors** with SIMD CPU (`aarch64 NEON` + macOS Accelerate AMX) and Apple Metal GPU acceleration (GPU-resident weight cache, bump-allocated unified-memory scratch arena, `simdgroup_float8x8` FP32 GEMM, and single-command-buffer batched execution). No Python runtime is required at inference time.
 
 ## Supported Models
