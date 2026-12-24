@@ -1,4 +1,4 @@
-"""Oracle verification: zmol Monroe (GRIT 3D+stereo) vs official blazejba/Monroe PyTorch."""
+"""Oracle verification: zcfm Monroe (GRIT 3D+stereo) vs official blazejba/Monroe PyTorch."""
 
 from __future__ import annotations
 
@@ -32,11 +32,11 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     smi_path = repo / "tests/oracle_smiles.txt"
     smiles = [s.strip() for s in smi_path.read_text().splitlines() if s.strip()]
-    zmol_bin = repo / "zig-out/bin/zmol"
+    zcfm_bin = repo / "zig-out/bin/zcfm"
 
     # Build a clean standalone Monroe PyTorch oracle using downloaded monroe/model files
-    ref_dir = Path.home() / ".cache/zmol/ref/monroe"
-    src_dir = Path.home() / ".cache/zmol/monroe"
+    ref_dir = Path.home() / ".cache/zcfm/ref/monroe"
+    src_dir = Path.home() / ".cache/zcfm/monroe"
     import types
     monroe_pkg = types.ModuleType("monroe")
     model_pkg = types.ModuleType("monroe.model")
@@ -97,7 +97,7 @@ def main() -> None:
                 writer.write(mol)
         writer.close()
 
-        # Re-read exact 4-decimal SDF coordinates so PyTorch and zmol see identical floats.
+        # Re-read exact 4-decimal SDF coordinates so PyTorch and zcfm see identical floats.
         refs = []
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -124,7 +124,7 @@ def main() -> None:
         for flag in ("--cpu", "--gpu"):
             out_npy = Path(td) / f"mr_{flag[2:]}.npy"
             res = subprocess.run(
-                [str(zmol_bin), "encode", "--model", "monroe", "--input", str(sdf_path), "--out", str(out_npy), flag],
+                [str(zcfm_bin), "encode", "--model", "monroe", "--input", str(sdf_path), "--out", str(out_npy), flag],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -136,7 +136,7 @@ def main() -> None:
 
         out_smi = Path(td) / "mr_smi.npy"
         res_s = subprocess.run(
-            [str(zmol_bin), "encode", "--model", "monroe", "--input", str(smi_path), "--out", str(out_smi), "--cpu"],
+            [str(zcfm_bin), "encode", "--model", "monroe", "--input", str(smi_path), "--out", str(out_smi), "--cpu"],
             capture_output=True,
             text=True,
             check=True,

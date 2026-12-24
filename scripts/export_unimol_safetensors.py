@@ -50,9 +50,9 @@ def export_unimol(src_pt: Path, dict_path: Path, dst: Path) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--src", type=Path, default=Path.home() / ".cache/zmol/unimol/mol_pre_no_h_220816.pt")
-    p.add_argument("--dict", type=Path, default=Path.home() / ".cache/zmol/unimol/mol.dict.txt")
-    p.add_argument("--dst", type=Path, default=Path.home() / ".cache/zmol/safetensors/unimol.safetensors")
+    p.add_argument("--src", type=Path, default=Path.home() / ".cache/zcfm/unimol/mol_pre_no_h_220816.pt")
+    p.add_argument("--dict", type=Path, default=Path.home() / ".cache/zcfm/unimol/mol.dict.txt")
+    p.add_argument("--dst", type=Path, default=Path.home() / ".cache/zcfm/safetensors/unimol.safetensors")
     args = p.parse_args()
     export_unimol(args.src, args.dict, args.dst)
 

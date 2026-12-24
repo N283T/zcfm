@@ -99,7 +99,7 @@ pub fn writeCsvF32(
 test "npy roundtrip header alignment" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
-    const tmp_path = "/tmp/zmol_test_npy.npy";
+    const tmp_path = "/tmp/zcfm_test_npy.npy";
     const vals = [_]f32{ 1.0, -2.5, 3.25, 0.0, 4.75, -0.125 };
     try writeNpyF32(std.testing.allocator, io, tmp_path, &vals, 2, 3);
     defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};

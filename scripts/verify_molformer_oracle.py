@@ -1,4 +1,4 @@
-"""Oracle verification: zmol MoLFormer-XL-both-10pct vs HF PyTorch (deterministic feature map)."""
+"""Oracle verification: zcfm MoLFormer-XL-both-10pct vs HF PyTorch (deterministic feature map)."""
 
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     smi_path = repo / "tests/oracle_smiles.txt"
     smiles = [s.strip() for s in smi_path.read_text().splitlines() if s.strip()]
-    src_dir = Path.home() / ".cache/zmol/molformer"
-    zmol_bin = repo / "zig-out/bin/zmol"
+    src_dir = Path.home() / ".cache/zcfm/molformer"
+    zcfm_bin = repo / "zig-out/bin/zcfm"
 
     tok = AutoTokenizer.from_pretrained(str(src_dir), trust_remote_code=True)
     model = AutoModel.from_pretrained(str(src_dir), trust_remote_code=True, deterministic_eval=True).eval()
@@ -52,7 +52,7 @@ def main() -> None:
         for flag in ("--cpu", "--gpu"):
             out_npy = Path(td) / f"mf_{flag[2:]}.npy"
             res = subprocess.run(
-                [str(zmol_bin), "encode", "--model", "molformer", "--input", str(smi_path), "--out", str(out_npy), "--pool", "mean", flag],
+                [str(zcfm_bin), "encode", "--model", "molformer", "--input", str(smi_path), "--out", str(out_npy), "--pool", "mean", flag],
                 capture_output=True,
                 text=True,
                 check=True,

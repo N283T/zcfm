@@ -60,8 +60,8 @@ def export_molformer(src_dir: Path, dst: Path) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--src-dir", type=Path, default=Path.home() / ".cache/zmol/molformer")
-    p.add_argument("--dst", type=Path, default=Path.home() / ".cache/zmol/safetensors/molformer.safetensors")
+    p.add_argument("--src-dir", type=Path, default=Path.home() / ".cache/zcfm/molformer")
+    p.add_argument("--dst", type=Path, default=Path.home() / ".cache/zcfm/safetensors/molformer.safetensors")
     args = p.parse_args()
     export_molformer(args.src_dir, args.dst)
 

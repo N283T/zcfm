@@ -51,8 +51,8 @@ def export_baby_omni(src: Path, dst: Path) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--src", type=Path, default=Path.home() / ".cache/zmol/baby-omni/baby-omni.pt")
-    p.add_argument("--dst", type=Path, default=Path.home() / ".cache/zmol/safetensors/baby-omni.safetensors")
+    p.add_argument("--src", type=Path, default=Path.home() / ".cache/zcfm/baby-omni/baby-omni.pt")
+    p.add_argument("--dst", type=Path, default=Path.home() / ".cache/zcfm/safetensors/baby-omni.safetensors")
     args = p.parse_args()
     export_baby_omni(args.src, args.dst)
 

@@ -1,4 +1,4 @@
-"""Oracle verification: zmol ChemBERTa-77M-MTR vs HuggingFace PyTorch."""
+"""Oracle verification: zcfm ChemBERTa-77M-MTR vs HuggingFace PyTorch."""
 
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     smi_path = repo / "tests/oracle_smiles.txt"
     smiles = [s.strip() for s in smi_path.read_text().splitlines() if s.strip()]
-    src_dir = Path.home() / ".cache/zmol/chemberta"
-    zmol_bin = repo / "zig-out/bin/zmol"
+    src_dir = Path.home() / ".cache/zcfm/chemberta"
+    zcfm_bin = repo / "zig-out/bin/zcfm"
 
     tok = AutoTokenizer.from_pretrained(str(src_dir))
     cfg = AutoConfig.from_pretrained(str(src_dir))
@@ -56,7 +56,7 @@ def main() -> None:
         for flag in ("--cpu", "--gpu"):
             out_npy = Path(td) / f"cb_{flag[2:]}.npy"
             res = subprocess.run(
-                [str(zmol_bin), "encode", "--model", "chemberta", "--input", str(smi_path), "--out", str(out_npy), "--pool", "mean", flag],
+                [str(zcfm_bin), "encode", "--model", "chemberta", "--input", str(smi_path), "--out", str(out_npy), "--pool", "mean", flag],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -68,7 +68,7 @@ def main() -> None:
 
         out_cls = Path(td) / "cb_cls.npy"
         subprocess.run(
-            [str(zmol_bin), "encode", "--model", "chemberta", "--input", str(smi_path), "--out", str(out_cls), "--pool", "cls", "--cpu"],
+            [str(zcfm_bin), "encode", "--model", "chemberta", "--input", str(smi_path), "--out", str(out_cls), "--pool", "cls", "--cpu"],
             capture_output=True,
             text=True,
             check=True,

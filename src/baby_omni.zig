@@ -179,14 +179,47 @@ pub const BabyOmni = struct {
         out: []f32,
     ) !void {
         if (out.len == 0 or out.len > self.d_h) return error.InvalidDim;
-        var g = try featurize.fromSmiles(allocator, smiles, .v2, .{}, null);
-        defer g.deinit(allocator);
+        const smi_list = [_][]const u8{smiles};
+        try self.encodeBatch(eng, allocator, &smi_list, out, out.len);
+    }
 
-        const n_v = g.n_atoms;
-        const n_e = g.n_edges;
+    /// Encode a batch of SMILES strings into `out` (shape `[smiles_list.len, out_dim]`).
+    /// Uses `featurize.BatchGraph` so message passing and readout execute as large
+    /// batched GEMMs (and a single `MTLCommandBuffer` on Metal).
+    pub fn encodeBatch(
+        self: *const BabyOmni,
+        eng: *ops.Engine,
+        allocator: Allocator,
+        smiles_list: []const []const u8,
+        out: []f32,
+        out_dim: usize,
+    ) !void {
+        if (out_dim == 0 or out_dim > self.d_h) return error.InvalidDim;
+        const n_mols = smiles_list.len;
+        if (n_mols == 0) return;
+
+        var bg = featurize.BatchGraph.init(self.d_v, self.d_e);
+        defer bg.deinit(allocator);
+        const offsets = try allocator.alloc(u32, n_mols + 1);
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+
+        for (smiles_list, 0..) |smi, mi| {
+            var g = try featurize.fromSmiles(allocator, smi, .v2, .{}, null);
+            defer g.deinit(allocator);
+            try bg.append(allocator, &g);
+            offsets[mi + 1] = @intCast(bg.numAtoms());
+        }
+
+        const n_v = bg.numAtoms();
+        const n_e = bg.numEdges();
         const d_v = self.d_v;
         const d_e = self.d_e;
         const d_h = self.d_h;
+
+        if (eng.metal_ctx) |*ctx| {
+            return self.encodeBatchMetal(ctx, allocator, &bg, offsets, n_mols, n_v, n_e, out, out_dim);
+        }
 
         const m_local = try allocator.alloc(f32, n_v * d_h);
         defer allocator.free(m_local);
@@ -201,13 +234,12 @@ pub const BabyOmni = struct {
         @memset(m_last, 0.0);
 
         if (n_e > 0) {
-            // H_0 = W_i(cat[V[src], E])
             const ve = try allocator.alloc(f32, n_e * (d_v + d_e));
             defer allocator.free(ve);
             for (0..n_e) |e| {
-                const s = g.src[e];
-                @memcpy(ve[e * (d_v + d_e) ..][0..d_v], g.V[s * d_v ..][0..d_v]);
-                @memcpy(ve[e * (d_v + d_e) + d_v ..][0..d_e], g.E[e * d_e ..][0..d_e]);
+                const s = bg.src.items[e];
+                @memcpy(ve[e * (d_v + d_e) ..][0..d_v], bg.V.items[s * d_v ..][0..d_v]);
+                @memcpy(ve[e * (d_v + d_e) + d_v ..][0..d_e], bg.E.items[e * d_e ..][0..d_e]);
             }
 
             const h0 = try allocator.alloc(f32, n_e * d_h);
@@ -226,10 +258,9 @@ pub const BabyOmni = struct {
             const wh_msg = try allocator.alloc(f32, n_e * d_h);
             defer allocator.free(wh_msg);
 
-            // Hop 0 aggregate to atoms
             @memset(m_v, 0.0);
             for (0..n_e) |e| {
-                ops.addInplace(m_v[g.dst[e] * d_h ..][0..d_h], h_cur[e * d_h ..][0..d_h]);
+                ops.addInplace(m_v[bg.dst.items[e] * d_h ..][0..d_h], h_cur[e * d_h ..][0..d_h]);
             }
             @memcpy(m_local, m_v);
             if (self.hop_weights) |hw| {
@@ -241,10 +272,9 @@ pub const BabyOmni = struct {
             }
 
             for (1..self.depth) |t| {
-                // Non-backtracking directed-bond message: M[e] = M_v[src[e]] - H[rev[e]]
                 for (0..n_e) |e| {
-                    const src_row = m_v[g.src[e] * d_h ..][0..d_h];
-                    const rev_row = h_cur[g.rev[e] * d_h ..][0..d_h];
+                    const src_row = m_v[bg.src.items[e] * d_h ..][0..d_h];
+                    const rev_row = h_cur[bg.rev.items[e] * d_h ..][0..d_h];
                     const dst_row = msg[e * d_h ..][0..d_h];
                     for (0..d_h) |c| dst_row[c] = src_row[c] - rev_row[c];
                 }
@@ -254,7 +284,7 @@ pub const BabyOmni = struct {
 
                 @memset(m_v, 0.0);
                 for (0..n_e) |e| {
-                    ops.addInplace(m_v[g.dst[e] * d_h ..][0..d_h], h_cur[e * d_h ..][0..d_h]);
+                    ops.addInplace(m_v[bg.dst.items[e] * d_h ..][0..d_h], h_cur[e * d_h ..][0..d_h]);
                 }
                 if (self.hop_weights) |hw| {
                     for (0..n_v) |v| {
@@ -267,13 +297,12 @@ pub const BabyOmni = struct {
             @memcpy(m_last, m_v);
         }
 
-        // Readout atom hidden states H_v = W_o(cat[...])
         const wo_in_dim = if (self.mp_type == .jk_dmpnn) (d_v + 2 * d_h) else (d_v + d_h);
         const wo_in = try allocator.alloc(f32, n_v * wo_in_dim);
         defer allocator.free(wo_in);
         for (0..n_v) |v| {
             const row = wo_in[v * wo_in_dim ..][0..wo_in_dim];
-            @memcpy(row[0..d_v], g.V[v * d_v ..][0..d_v]);
+            @memcpy(row[0..d_v], bg.V.items[v * d_v ..][0..d_v]);
             if (self.mp_type == .jk_dmpnn) {
                 @memcpy(row[d_v..][0..d_h], m_local[v * d_h ..][0..d_h]);
                 @memcpy(row[d_v + d_h ..][0..d_h], m_jk[v * d_h ..][0..d_h]);
@@ -286,14 +315,151 @@ pub const BabyOmni = struct {
         defer allocator.free(hv);
         try eng.linear(wo_in, self.w_o, self.b_o, hv, n_v, d_h, wo_in_dim, false);
         if (self.mp_type == .dmpnn) {
-            // Stock Chemprop v2 BondMessagePassing applies tau after W_o!
             self.applyAct(eng, hv);
         }
 
         const z_full = try allocator.alloc(f32, d_h);
         defer allocator.free(z_full);
-        try self.aggregate(eng, allocator, hv, n_v, z_full);
-        @memcpy(out, z_full[0..out.len]);
+        for (0..n_mols) |mi| {
+            const a0 = offsets[mi];
+            const a1 = offsets[mi + 1];
+            try self.aggregate(eng, allocator, hv[a0 * d_h .. a1 * d_h], a1 - a0, z_full);
+            @memcpy(out[mi * out_dim ..][0..out_dim], z_full[0..out_dim]);
+        }
+    }
+
+    fn encodeBatchMetal(
+        self: *const BabyOmni,
+        ctx: *ops.metal.Context,
+        allocator: Allocator,
+        bg: *const featurize.BatchGraph,
+        offsets: []const u32,
+        n_mols: usize,
+        n_v: usize,
+        n_e: usize,
+        out: []f32,
+        out_dim: usize,
+    ) !void {
+        const d_v = self.d_v;
+        const d_e = self.d_e;
+        const d_h = self.d_h;
+        const act_kind: ops.metal.ActKind = switch (self.act) {
+            .relu => .relu,
+            .leakyrelu => .leaky_relu,
+            .gelu => .gelu,
+        };
+
+        // Build VE on host once
+        const ve_host = if (n_e > 0) blk: {
+            const buf = try allocator.alloc(f32, n_e * (d_v + d_e));
+            for (0..n_e) |e| {
+                const s = bg.src.items[e];
+                @memcpy(buf[e * (d_v + d_e) ..][0..d_v], bg.V.items[s * d_v ..][0..d_v]);
+                @memcpy(buf[e * (d_v + d_e) + d_v ..][0..d_e], bg.E.items[e * d_e ..][0..d_e]);
+            }
+            break :blk buf;
+        } else null;
+        defer if (ve_host) |b| allocator.free(b);
+
+        var batch = try ctx.beginBatch();
+        defer batch.deinit();
+
+        const b_v = try batch.uploadF32(bg.V.items);
+        const b_m_v = try batch.scratchF32(n_v * d_h);
+        const b_m_local = try batch.scratchF32(n_v * d_h);
+        const b_m_jk = try batch.scratchF32(n_v * d_h);
+        batch.zeroF32(b_m_v, n_v * d_h);
+        batch.zeroF32(b_m_local, n_v * d_h);
+        batch.zeroF32(b_m_jk, n_v * d_h);
+
+        if (n_e > 0) {
+            const b_ve = try batch.uploadF32(ve_host.?);
+            const b_src = try batch.uploadU32(bg.src.items);
+            const b_dst = try batch.uploadU32(bg.dst.items);
+            const b_rev = try batch.uploadU32(bg.rev.items);
+            const b_h0 = try batch.scratchF32(n_e * d_h);
+            const b_h_cur = try batch.scratchF32(n_e * d_h);
+            const b_msg = try batch.scratchF32(n_e * d_h);
+            const b_wh = try batch.scratchF32(n_e * d_h);
+
+            try batch.linearW(b_ve, self.w_i, null, b_h0, n_e, d_h, d_v + d_e, false);
+            batch.copyF32(b_h_cur, b_h0, n_e * d_h);
+            switch (self.act) {
+                .relu => batch.relu(b_h_cur, n_e * d_h),
+                .leakyrelu => batch.leakyRelu(b_h_cur, n_e * d_h, 0.1),
+                .gelu => batch.gelu(b_h_cur, n_e * d_h),
+            }
+            batch.scatterAdd(b_m_v, b_h_cur, b_dst, n_e, d_h);
+            if (self.mp_type == .jk_dmpnn) {
+                batch.copyF32(b_m_local, b_m_v, n_v * d_h);
+                if (self.hop_weights) |hw| {
+                    const b_hw = try batch.weight(hw);
+                    batch.scaleAddRow(b_m_jk, b_m_v, b_hw.sub(0, d_h * @sizeOf(f32)), n_v, d_h);
+                }
+            }
+            for (1..self.depth) |t| {
+                batch.dmpnnMsg(b_m_v, b_h_cur, b_src, b_rev, b_msg, n_e, d_h);
+                try batch.linearW(b_msg, self.w_h, null, b_wh, n_e, d_h, d_h, false);
+                batch.dmpnnHUpdate(b_h0, b_wh, b_h_cur, n_e, d_h, act_kind, 0.1);
+                batch.zeroF32(b_m_v, n_v * d_h);
+                batch.scatterAdd(b_m_v, b_h_cur, b_dst, n_e, d_h);
+                if (self.mp_type == .jk_dmpnn) {
+                    if (self.hop_weights) |hw| {
+                        const b_hw = try batch.weight(hw);
+                        batch.scaleAddRow(b_m_jk, b_m_v, b_hw.sub(t * d_h * @sizeOf(f32), d_h * @sizeOf(f32)), n_v, d_h);
+                    }
+                }
+            }
+        }
+
+        const wo_in_dim = if (self.mp_type == .jk_dmpnn) (d_v + 2 * d_h) else (d_v + d_h);
+        const b_wo_in = try batch.scratchF32(n_v * wo_in_dim);
+        if (self.mp_type == .jk_dmpnn) {
+            batch.concat3(b_v, b_m_local, b_m_jk, b_wo_in, n_v, d_v, d_h, d_h);
+        } else {
+            batch.concat2(b_v, b_m_v, b_wo_in, n_v, d_v, d_h);
+        }
+
+        const b_hv = try batch.scratchF32(n_v * d_h);
+        try batch.linearW(b_wo_in, self.w_o, self.b_o, b_hv, n_v, d_h, wo_in_dim, false);
+        if (self.mp_type == .dmpnn) {
+            switch (self.act) {
+                .relu => batch.relu(b_hv, n_v * d_h),
+                .leakyrelu => batch.leakyRelu(b_hv, n_v * d_h, 0.1),
+                .gelu => batch.gelu(b_hv, n_v * d_h),
+            }
+        }
+
+        const pool_mode: ?u32 = switch (self.agg_type) {
+            .mean => 0,
+            .sum => 1,
+            .norm => 2,
+            else => null,
+        };
+        if (pool_mode) |pm| {
+            const b_offs = try batch.uploadU32(offsets);
+            const b_out = try batch.scratchF32(n_mols * d_h);
+            batch.batchPool(b_hv, b_offs, b_out, n_v, n_mols, d_h, pm);
+            try batch.commitAndWait();
+            const pooled = b_out.slice(f32);
+            for (0..n_mols) |mi| {
+                @memcpy(out[mi * out_dim ..][0..out_dim], pooled[mi * d_h ..][0..out_dim]);
+            }
+            return;
+        }
+
+        try batch.commitAndWait();
+        const hv_slice = b_hv.slice(f32)[0 .. n_v * d_h];
+        const z_full = try allocator.alloc(f32, d_h);
+        defer allocator.free(z_full);
+        var cpu_eng = try ops.Engine.init(allocator, .cpu);
+        defer cpu_eng.deinit();
+        for (0..n_mols) |mi| {
+            const a0 = offsets[mi];
+            const a1 = offsets[mi + 1];
+            try self.aggregate(&cpu_eng, allocator, hv_slice[a0 * d_h .. a1 * d_h], a1 - a0, z_full);
+            @memcpy(out[mi * out_dim ..][0..out_dim], z_full[0..out_dim]);
+        }
     }
 
     fn aggregate(

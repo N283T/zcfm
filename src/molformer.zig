@@ -210,6 +210,10 @@ pub const Molformer = struct {
             }
         }
 
+        if (eng.metal_ctx) |*mctx| {
+            return self.encodeIdsMetal(mctx, allocator, ids, cos_tab, sin_tab, pool, out);
+        }
+
         const x = try allocator.alloc(f32, seq * d);
         defer allocator.free(x);
         const tmp = try allocator.alloc(f32, seq * d);
@@ -339,6 +343,72 @@ pub const Molformer = struct {
                 const inv = 1.0 / @as(f32, @floatFromInt(seq));
                 for (out) |*val| val.* *= inv;
             },
+        }
+    }
+
+    fn encodeIdsMetal(
+        self: *const Molformer,
+        mctx: *ops.metal.Context,
+        allocator: Allocator,
+        ids: []const u32,
+        cos_tab: []const f32,
+        sin_tab: []const f32,
+        pool: PoolMode,
+        out: []f32,
+    ) !void {
+        const seq = ids.len;
+        const d = self.hidden_size;
+        const nh = self.num_heads;
+        const hd = self.head_dim;
+        const rf = self.num_rf;
+        const ffn = self.intermediate_size;
+
+        const emb_host = try allocator.alloc(f32, seq * d);
+        defer allocator.free(emb_host);
+        for (ids, 0..) |id, i| {
+            @memcpy(emb_host[i * d ..][0..d], self.word_emb[@as(usize, id) * d ..][0..d]);
+        }
+
+        var batch = try mctx.beginBatch();
+        defer batch.deinit();
+
+        const b_x = try batch.uploadF32(emb_host);
+        const b_cos = try batch.uploadF32(cos_tab);
+        const b_sin = try batch.uploadF32(sin_tab);
+        const b_tmp = try batch.scratchF32(seq * d);
+        const b_q = try batch.scratchF32(seq * d);
+        const b_k = try batch.scratchF32(seq * d);
+        const b_v = try batch.scratchF32(seq * d);
+        const b_ctx = try batch.scratchF32(seq * d);
+        const b_inter = try batch.scratchF32(seq * ffn);
+        const b_phi_q = try batch.scratchF32(nh * seq * rf);
+        const b_phi_k = try batch.scratchF32(nh * seq * rf);
+
+        for (self.layers) |l| {
+            try batch.linearW(b_x, l.q_w, l.q_b, b_q, seq, d, d, false);
+            try batch.linearW(b_x, l.k_w, l.k_b, b_k, seq, d, d, false);
+            try batch.linearW(b_x, l.v_w, l.v_b, b_v, seq, d, d, false);
+            const b_fm = try batch.weight(l.fm_w);
+            batch.molformerLinAttn(b_q, b_k, b_v, b_cos, b_sin, b_fm, b_ctx, b_phi_q, b_phi_k, seq, nh, hd, rf, self.lin_attn_eps);
+            try batch.linearW(b_ctx, l.attn_out_w, l.attn_out_b, b_tmp, seq, d, d, false);
+            batch.addInplace(b_tmp, b_x, seq * d);
+            try batch.layerNormW(b_tmp, l.attn_ln_w, l.attn_ln_b, b_x, seq, d, self.ln_eps);
+            try batch.linearW(b_x, l.ffn_in_w, l.ffn_in_b, b_inter, seq, ffn, d, false);
+            batch.gelu(b_inter, seq * ffn);
+            try batch.linearW(b_inter, l.ffn_out_w, l.ffn_out_b, b_tmp, seq, d, ffn, false);
+            batch.addInplace(b_tmp, b_x, seq * d);
+            try batch.layerNormW(b_tmp, l.out_ln_w, l.out_ln_b, b_x, seq, d, self.ln_eps);
+        }
+
+        try batch.layerNormW(b_x, self.final_ln_w, self.final_ln_b, b_tmp, seq, d, self.ln_eps);
+        if (pool == .mean) {
+            const b_out = try batch.scratchF32(d);
+            batch.meanPool(b_tmp, b_out, seq, d);
+            try batch.commitAndWait();
+            @memcpy(out, b_out.slice(f32)[0..d]);
+        } else {
+            try batch.commitAndWait();
+            @memcpy(out, b_tmp.slice(f32)[0..d]);
         }
     }
 };

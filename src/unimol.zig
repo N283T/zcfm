@@ -299,6 +299,10 @@ pub const UniMol = struct {
             }
         }
 
+        if (eng.metal_ctx) |*mctx| {
+            return self.encodeAtomsMetal(mctx, allocator, tokens, gbf_feat, seq, pool, out, scale);
+        }
+
         const gbf_h = try allocator.alloc(f32, n_pairs * k_gbf);
         defer allocator.free(gbf_h);
         try eng.linear(gbf_feat, self.gbf_proj1_w, self.gbf_proj1_b, gbf_h, n_pairs, k_gbf, k_gbf, false);
@@ -385,6 +389,86 @@ pub const UniMol = struct {
                 const inv = 1.0 / @as(f32, @floatFromInt(seq));
                 for (out) |*val| val.* *= inv;
             },
+        }
+    }
+
+    fn encodeAtomsMetal(
+        self: *const UniMol,
+        mctx: *ops.metal.Context,
+        allocator: Allocator,
+        tokens: []const u32,
+        gbf_feat: []const f32,
+        seq: usize,
+        pool: PoolMode,
+        out: []f32,
+        scale: f32,
+    ) !void {
+        const d = self.embed_dim;
+        const nh = self.num_heads;
+        const hd = self.head_dim;
+        const k_gbf = self.num_kernels;
+        const ffn = self.ffn_dim;
+        const n_pairs = seq * seq;
+
+        const emb_host = try allocator.alloc(f32, seq * d);
+        defer allocator.free(emb_host);
+        for (tokens, 0..) |tid, i| {
+            @memcpy(emb_host[i * d ..][0..d], self.embed_tokens[@as(usize, tid) * d ..][0..d]);
+        }
+
+        var batch = try mctx.beginBatch();
+        defer batch.deinit();
+
+        const b_gbf_in = try batch.uploadF32(gbf_feat);
+        const b_gbf_h = try batch.scratchF32(n_pairs * k_gbf);
+        const b_gbf_out = try batch.scratchF32(n_pairs * nh);
+        var b_cur_bias = try batch.scratchF32(nh * n_pairs);
+        var b_nxt_bias = try batch.scratchF32(nh * n_pairs);
+
+        try batch.linearW(b_gbf_in, self.gbf_proj1_w, self.gbf_proj1_b, b_gbf_h, n_pairs, k_gbf, k_gbf, false);
+        batch.gelu(b_gbf_h, n_pairs * k_gbf);
+        try batch.linearW(b_gbf_h, self.gbf_proj2_w, self.gbf_proj2_b, b_gbf_out, n_pairs, nh, k_gbf, false);
+        batch.permuteNNHtoHNN(b_gbf_out, b_cur_bias, seq, nh);
+
+        const b_x_norm = try batch.uploadF32(emb_host);
+        const b_x = try batch.scratchF32(seq * d);
+        try batch.layerNormW(b_x_norm, self.emb_ln_w, self.emb_ln_b, b_x, seq, d, 1e-5);
+
+        const b_qkv = try batch.scratchF32(seq * 3 * d);
+        const b_q = try batch.scratchF32(seq * d);
+        const b_k = try batch.scratchF32(seq * d);
+        const b_v = try batch.scratchF32(seq * d);
+        const b_ctx = try batch.scratchF32(seq * d);
+        const b_inter = try batch.scratchF32(seq * ffn);
+
+        for (self.layers) |l| {
+            try batch.layerNormW(b_x, l.attn_ln_w, l.attn_ln_b, b_x_norm, seq, d, 1e-5);
+            try batch.linearW(b_x_norm, l.in_proj_w, l.in_proj_b, b_qkv, seq, 3 * d, d, false);
+            batch.splitQkv(b_qkv, b_q, b_k, b_v, seq, d);
+            batch.mhaBiased(b_q, b_k, b_v, b_cur_bias, b_ctx, b_nxt_bias, seq, nh, hd, scale);
+            const tmp_b = b_cur_bias;
+            b_cur_bias = b_nxt_bias;
+            b_nxt_bias = tmp_b;
+
+            try batch.linearW(b_ctx, l.out_proj_w, l.out_proj_b, b_x_norm, seq, d, d, false);
+            batch.addInplace(b_x, b_x_norm, seq * d);
+
+            try batch.layerNormW(b_x, l.final_ln_w, l.final_ln_b, b_x_norm, seq, d, 1e-5);
+            try batch.linearW(b_x_norm, l.fc1_w, l.fc1_b, b_inter, seq, ffn, d, false);
+            batch.gelu(b_inter, seq * ffn);
+            try batch.linearW(b_inter, l.fc2_w, l.fc2_b, b_x_norm, seq, d, ffn, false);
+            batch.addInplace(b_x, b_x_norm, seq * d);
+        }
+
+        try batch.layerNormW(b_x, self.final_ln_w, self.final_ln_b, b_x_norm, seq, d, 1e-5);
+        if (pool == .mean) {
+            const b_out = try batch.scratchF32(d);
+            batch.meanPool(b_x_norm, b_out, seq, d);
+            try batch.commitAndWait();
+            @memcpy(out, b_out.slice(f32)[0..d]);
+        } else {
+            try batch.commitAndWait();
+            @memcpy(out, b_x_norm.slice(f32)[0..d]);
         }
     }
 };

@@ -1,4 +1,4 @@
-"""Oracle verification: zmol Uni-Mol (mol_pre_no_h_220816) vs PyTorch reference.
+"""Oracle verification: zcfm Uni-Mol (mol_pre_no_h_220816) vs PyTorch reference.
 
 Verifies BOTH:
 1. Exact 3D coordinate parity (same `.sdf` conformers generated once by RDKit).
@@ -96,10 +96,10 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     smi_path = repo / "tests/oracle_smiles.txt"
     smiles = [s.strip() for s in smi_path.read_text().splitlines() if s.strip()]
-    dict_lines = [l.strip() for l in (Path.home() / ".cache/zmol/unimol/mol.dict.txt").read_text().splitlines() if l.strip()]
+    dict_lines = [l.strip() for l in (Path.home() / ".cache/zcfm/unimol/mol.dict.txt").read_text().splitlines() if l.strip()]
     vocab = {t: i for i, t in enumerate(dict_lines)}
-    sd = torch.load(Path.home() / ".cache/zmol/unimol/mol_pre_no_h_220816.pt", map_location="cpu", weights_only=False)["model"]
-    zmol_bin = repo / "zig-out/bin/zmol"
+    sd = torch.load(Path.home() / ".cache/zcfm/unimol/mol_pre_no_h_220816.pt", map_location="cpu", weights_only=False)["model"]
+    zcfm_bin = repo / "zig-out/bin/zcfm"
 
     with tempfile.TemporaryDirectory() as td:
         sdf_path = Path(td) / "mols.sdf"
@@ -117,7 +117,7 @@ def main() -> None:
                 writer.write(mol_noh)
         writer.close()
 
-        # Re-read exact 4-decimal SDF coordinates so PyTorch and zmol see identical floats.
+        # Re-read exact 4-decimal SDF coordinates so PyTorch and zcfm see identical floats.
         refs = []
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -135,7 +135,7 @@ def main() -> None:
         for flag in ("--cpu", "--gpu"):
             out_npy = Path(td) / f"um_{flag[2:]}.npy"
             res = subprocess.run(
-                [str(zmol_bin), "encode", "--model", "unimol", "--input", str(sdf_path), "--out", str(out_npy), "--pool", "cls", flag],
+                [str(zcfm_bin), "encode", "--model", "unimol", "--input", str(sdf_path), "--out", str(out_npy), "--pool", "cls", flag],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -148,7 +148,7 @@ def main() -> None:
         # End-to-end SMILES comparison (zchem ETKDGv3 vs RDKit ETKDGv3)
         out_smi = Path(td) / "um_smi.npy"
         res_s = subprocess.run(
-            [str(zmol_bin), "encode", "--model", "unimol", "--input", str(smi_path), "--out", str(out_smi), "--pool", "cls", "--cpu"],
+            [str(zcfm_bin), "encode", "--model", "unimol", "--input", str(smi_path), "--out", str(out_smi), "--pool", "cls", "--cpu"],
             capture_output=True,
             text=True,
             check=True,

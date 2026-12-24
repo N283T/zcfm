@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     const link_libc: ?bool = if (target.result.os.tag == .linux and target.result.abi.isGnu()) true else null;
     const zchem = b.dependency("zchem", .{ .target = target, .optimize = optimize }).module("zchem");
 
-    const lib = b.addModule("zmol", .{
+    const lib = b.addModule("zcfm", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const exe = b.addExecutable(.{
-        .name = "zmol",
+        .name = "zcfm",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
-                .{ .name = "zmol", .module = lib },
+                .{ .name = "zcfm", .module = lib },
             },
         }),
     });
@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
-    b.step("run", "Run zmol").dependOn(&run.step);
+    b.step("run", "Run zcfm").dependOn(&run.step);
 
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text") orelse &.{};
     const test_step = b.step("test", "Run unit tests");

@@ -1,4 +1,4 @@
-//! Multi-threaded SIMD CPU + Apple Metal compute primitives for zmol.
+//! Multi-threaded SIMD CPU + Apple Metal compute primitives for zcfm.
 
 const std = @import("std");
 const builtin = @import("builtin");

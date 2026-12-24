@@ -1,4 +1,4 @@
-"""Oracle verification: zmol Baby-Omni vs baby_chemeleon PyTorch.
+"""Oracle verification: zcfm Baby-Omni vs baby_chemeleon PyTorch.
 
 Uses `baby_chemeleon.BabyCheMeleon` when `cuik_molmaker` is available, and falls back
 to a pure-Python Chemprop v2 featurizer + the exact `baby-omni.pt` weights on platforms
@@ -130,8 +130,8 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     smi_path = repo / "tests/oracle_smiles.txt"
     smiles = [s.strip() for s in smi_path.read_text().splitlines() if s.strip()]
-    pt_path = Path.home() / ".cache/zmol/baby-omni/baby-omni.pt"
-    zmol_bin = repo / "zig-out/bin/zmol"
+    pt_path = Path.home() / ".cache/zcfm/baby-omni/baby-omni.pt"
+    zcfm_bin = repo / "zig-out/bin/zcfm"
 
     t0 = time.perf_counter()
     try:
@@ -148,7 +148,7 @@ def main() -> None:
         for flag in ("--cpu", "--gpu"):
             out_npy = Path(td) / f"baby_{flag[2:]}.npy"
             res = subprocess.run(
-                [str(zmol_bin), "encode", "--model", "baby-omni", "--input", str(smi_path), "--out", str(out_npy), flag],
+                [str(zcfm_bin), "encode", "--model", "baby-omni", "--input", str(smi_path), "--out", str(out_npy), flag],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -161,7 +161,7 @@ def main() -> None:
 
         out_128 = Path(td) / "baby_128.npy"
         subprocess.run(
-            [str(zmol_bin), "encode", "--model", "baby-omni", "--input", str(smi_path), "--out", str(out_128), "--dim", "128", "--cpu"],
+            [str(zcfm_bin), "encode", "--model", "baby-omni", "--input", str(smi_path), "--out", str(out_128), "--dim", "128", "--cpu"],
             capture_output=True,
             text=True,
             check=True,
