@@ -1,0 +1,13 @@
+zig-out/
+.zig-cache/
+weights/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.npy
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

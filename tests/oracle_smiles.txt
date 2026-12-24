@@ -1,0 +1,12 @@
+CC(=O)Oc1ccccc1C(=O)O
+Cn1cnc2c1c(=O)n(c(=O)n2C)C
+CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O
+c1ccc(cc1)[N+](=O)[O-]
+Clc1ccc(cc1)C(c2ccc(Cl)cc2)C(Cl)(Cl)Cl
+C1CCC2=C(C1)C(=O)NC(=S)N2
+Br/C=C/C#N
+c1c[nH]c2ccccc12
+C1CCCCCCCCCCC1
+CC(C)(C)NCC(O)c1ccc(O)c(CO)c1
+O=C([O-])C(N)Cc1ccc(O)cc1
+CN1CCC[C@H]1c2cccnc2

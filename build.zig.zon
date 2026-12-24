@@ -1,0 +1,10 @@
+.{
+    .name = .zmol,
+    .version = "0.1.0",
+    .fingerprint = 0xc3a89d8c96c8b709,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zchem = .{ .path = "../zchem" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },
+}
