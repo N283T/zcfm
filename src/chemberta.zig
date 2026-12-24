@@ -71,6 +71,15 @@ pub const Chemberta = struct {
     emb_ln_b: []f32,
     layers: []Layer,
 
+    // Optional MTR 199-task regression head (ChemBERTa-77M-MTR)
+    num_mtr_tasks: usize = 0,
+    reg_dense_w: ?[]f32 = null,
+    reg_dense_b: ?[]f32 = null,
+    reg_out_w: ?[]f32 = null,
+    reg_out_b: ?[]f32 = null,
+    norm_mean: ?[]f32 = null,
+    norm_std: ?[]f32 = null,
+
     pub fn load(allocator: Allocator, path: []const u8) !Chemberta {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
@@ -130,6 +139,9 @@ pub const Chemberta = struct {
         const emb_ln_b = try store.allocF32(allocator, "roberta.embeddings.LayerNorm.bias");
         errdefer allocator.free(emb_ln_b);
 
+        const num_mtr_tasks = try parseMetaUsize(&store, "num_mtr_tasks", 0);
+        const has_reg = store.get("regression.dense.weight") != null and store.get("norm_mean") != null;
+
         return .{
             .allocator = allocator,
             .hidden_size = hidden_size,
@@ -147,6 +159,13 @@ pub const Chemberta = struct {
             .emb_ln_w = emb_ln_w,
             .emb_ln_b = emb_ln_b,
             .layers = layers,
+            .num_mtr_tasks = if (has_reg) (if (num_mtr_tasks > 0) num_mtr_tasks else store.get("norm_mean").?.numel()) else 0,
+            .reg_dense_w = if (has_reg) try store.allocF32(allocator, "regression.dense.weight") else null,
+            .reg_dense_b = if (has_reg) try store.allocF32(allocator, "regression.dense.bias") else null,
+            .reg_out_w = if (has_reg) try store.allocF32(allocator, "regression.out_proj.weight") else null,
+            .reg_out_b = if (has_reg) try store.allocF32(allocator, "regression.out_proj.bias") else null,
+            .norm_mean = if (has_reg) try store.allocF32(allocator, "norm_mean") else null,
+            .norm_std = if (has_reg) try store.allocF32(allocator, "norm_std") else null,
         };
     }
 
@@ -157,9 +176,150 @@ pub const Chemberta = struct {
         self.allocator.free(self.type_emb);
         self.allocator.free(self.emb_ln_w);
         self.allocator.free(self.emb_ln_b);
+        if (self.reg_dense_w) |x| self.allocator.free(x);
+        if (self.reg_dense_b) |x| self.allocator.free(x);
+        if (self.reg_out_w) |x| self.allocator.free(x);
+        if (self.reg_out_b) |x| self.allocator.free(x);
+        if (self.norm_mean) |x| self.allocator.free(x);
+        if (self.norm_std) |x| self.allocator.free(x);
         for (self.layers) |*l| l.deinit(self.allocator);
         self.allocator.free(self.layers);
         self.* = undefined;
+    }
+
+    /// Encode a batch of SMILES strings into `out` (`[smiles_list.len, hidden_size]`).
+    /// On Metal, packs all padded sequences into a single `MTLCommandBuffer`.
+    pub fn encodeBatch(
+        self: *const Chemberta,
+        eng: *ops.Engine,
+        allocator: Allocator,
+        smiles_list: []const []const u8,
+        pool: PoolMode,
+        out: []f32,
+    ) !void {
+        const n_b = smiles_list.len;
+        if (n_b == 0) return;
+        const d = self.hidden_size;
+
+        if (eng.metal_ctx) |*mctx| {
+            return self.encodeBatchMetal(mctx, allocator, smiles_list, pool, out);
+        }
+        for (smiles_list, 0..) |smi, bi| {
+            try self.encodeOne(eng, allocator, smi, pool, out[bi * d ..][0..d]);
+        }
+    }
+
+    fn encodeBatchMetal(
+        self: *const Chemberta,
+        mctx: *ops.metal.Context,
+        allocator: Allocator,
+        smiles_list: []const []const u8,
+        pool: PoolMode,
+        out: []f32,
+    ) !void {
+        const n_b = smiles_list.len;
+        const d = self.hidden_size;
+        const ffn = self.intermediate_size;
+        const max_seq_lim = @min(self.max_pos - self.pad_token_id - 1, 512);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+
+        const all_ids = try allocator.alloc([]u32, n_b);
+        defer {
+            for (all_ids) |ids| allocator.free(ids);
+            allocator.free(all_ids);
+        }
+        const seq_lens = try allocator.alloc(u32, n_b);
+        defer allocator.free(seq_lens);
+        var max_seq: usize = 0;
+        for (smiles_list, 0..) |smi, bi| {
+            const ids = try tok.tokenizeChemberta(allocator, &self.vocab, smi, max_seq_lim);
+            all_ids[bi] = ids;
+            seq_lens[bi] = @intCast(ids.len);
+            if (ids.len > max_seq) max_seq = ids.len;
+        }
+        const rows = n_b * max_seq;
+        const emb_host = try allocator.alloc(f32, rows * d);
+        defer allocator.free(emb_host);
+        @memset(emb_host, 0.0);
+        for (all_ids, 0..) |ids, bi| {
+            for (ids, 0..) |id, i| {
+                const pos_idx = self.pad_token_id + 1 + i;
+                const wr = self.word_emb[@as(usize, id) * d ..][0..d];
+                const pr = self.pos_emb[pos_idx * d ..][0..d];
+                const tr = self.type_emb[0..d];
+                const xr = emb_host[(bi * max_seq + i) * d ..][0..d];
+                for (0..d) |c| xr[c] = wr[c] + pr[c] + tr[c];
+            }
+        }
+
+        var batch = try mctx.beginBatch();
+        defer batch.deinit();
+
+        const b_tmp = try batch.uploadF32(emb_host);
+        const b_lens = try batch.uploadU32(seq_lens);
+        const b_x = try batch.scratchF32(rows * d);
+        const b_q = try batch.scratchF32(rows * d);
+        const b_k = try batch.scratchF32(rows * d);
+        const b_v = try batch.scratchF32(rows * d);
+        const b_ctx = try batch.scratchF32(rows * d);
+        const b_inter = try batch.scratchF32(rows * ffn);
+        const b_out = try batch.scratchF32(n_b * d);
+
+        try batch.layerNormW(b_tmp, self.emb_ln_w, self.emb_ln_b, b_x, rows, d, self.ln_eps);
+
+        for (self.layers) |l| {
+            try batch.linearW(b_x, l.q_w, l.q_b, b_q, rows, d, d, false);
+            try batch.linearW(b_x, l.k_w, l.k_b, b_k, rows, d, d, false);
+            try batch.linearW(b_x, l.v_w, l.v_b, b_v, rows, d, d, false);
+            batch.mhaPadBatch(b_q, b_k, b_v, b_lens, b_ctx, n_b, max_seq, self.num_heads, self.head_dim, scale);
+            try batch.linearW(b_ctx, l.attn_out_w, l.attn_out_b, b_tmp, rows, d, d, false);
+            batch.addInplace(b_tmp, b_x, rows * d);
+            try batch.layerNormW(b_tmp, l.attn_ln_w, l.attn_ln_b, b_x, rows, d, self.ln_eps);
+            try batch.linearW(b_x, l.ffn_in_w, l.ffn_in_b, b_inter, rows, ffn, d, false);
+            batch.gelu(b_inter, rows * ffn);
+            try batch.linearW(b_inter, l.ffn_out_w, l.ffn_out_b, b_tmp, rows, d, ffn, false);
+            batch.addInplace(b_tmp, b_x, rows * d);
+            try batch.layerNormW(b_tmp, l.out_ln_w, l.out_ln_b, b_x, rows, d, self.ln_eps);
+        }
+
+        if (pool == .mean) {
+            batch.meanPoolMaskedBatch(b_x, b_lens, b_out, n_b, max_seq, self.num_heads, self.head_dim);
+        } else {
+            batch.clsPoolBatch(b_x, b_out, n_b, max_seq, self.num_heads, self.head_dim);
+        }
+        try batch.commitAndWait();
+        @memcpy(out[0 .. n_b * d], b_out.slice(f32)[0 .. n_b * d]);
+    }
+
+    /// Run ChemBERTa-77M-MTR 199-task regression head (uses `[CLS]` -> dense -> ReLU -> out_proj -> unscale).
+    pub fn predictMtrBatch(
+        self: *const Chemberta,
+        eng: *ops.Engine,
+        allocator: Allocator,
+        smiles_list: []const []const u8,
+        out: []f32,
+    ) !void {
+        if (self.num_mtr_tasks == 0 or self.reg_dense_w == null) return error.MissingRegressionHead;
+        const n_b = smiles_list.len;
+        if (n_b == 0) return;
+        const d = self.hidden_size;
+        const n_t = self.num_mtr_tasks;
+
+        const cls_buf = try allocator.alloc(f32, n_b * d);
+        defer allocator.free(cls_buf);
+        try self.encodeBatch(eng, allocator, smiles_list, .cls, cls_buf);
+
+        const hid = try allocator.alloc(f32, n_b * d);
+        defer allocator.free(hid);
+        try eng.linear(cls_buf, self.reg_dense_w.?, self.reg_dense_b.?, hid, n_b, d, d, false);
+        eng.reluInplace(hid);
+        try eng.linear(hid, self.reg_out_w.?, self.reg_out_b.?, out[0 .. n_b * n_t], n_b, n_t, d, false);
+        const nm = self.norm_mean.?;
+        const ns = self.norm_std.?;
+        for (0..n_b) |bi| {
+            const row = out[bi * n_t ..][0..n_t];
+            for (0..n_t) |ti| row[ti] = row[ti] * ns[ti] + nm[ti];
+        }
     }
 
     pub fn encodeOne(

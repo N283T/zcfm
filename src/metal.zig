@@ -996,6 +996,329 @@ pub const msl_source: [:0]const u8 =
     \\    if (i < p.n) x[i] *= p.s;
     \\}
     \\
+    \\kernel void sigmoid_f32(
+    \\    device float* x [[buffer(0)]],
+    \\    constant uint& n [[buffer(1)]],
+    \\    uint i [[thread_position_in_grid]])
+    \\{
+    \\    if (i < n) x[i] = 1.0f / (1.0f + exp(-x[i]));
+    \\}
+    \\
+    \\struct UnscaleParams { uint rows; uint cols; };
+    \\kernel void unscale_f32(
+    \\    device float* X [[buffer(0)]],
+    \\    device const float* scale [[buffer(1)]],
+    \\    device const float* mean [[buffer(2)]],
+    \\    constant UnscaleParams& p [[buffer(3)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint c = gid.x, r = gid.y;
+    \\    if (c >= p.cols || r >= p.rows) return;
+    \\    uint idx = r * p.cols + c;
+    \\    X[idx] = X[idx] * scale[c] + mean[c];
+    \\}
+    \\
+    \\// MiniMol batched GINE + VirtualNode(logsum) + global_max_pool
+    \\struct GineParams { uint n_v; uint n_e; uint n_mols; uint d; float scale_self; };
+    \\kernel void gine_self_scale_f32(
+    \\    device const float* x [[buffer(0)]],
+    \\    device float* agg [[buffer(1)]],
+    \\    constant GineParams& p [[buffer(2)]],
+    \\    uint i [[thread_position_in_grid]])
+    \\{
+    \\    uint n = p.n_v * p.d;
+    \\    if (i < n) agg[i] = x[i] * p.scale_self;
+    \\}
+    \\
+    \\kernel void gine_msg_add_f32(
+    \\    device atomic_float* agg [[buffer(0)]],
+    \\    device const float* x [[buffer(1)]],
+    \\    device const float* e_proj [[buffer(2)]],
+    \\    device const uint* src_idx [[buffer(3)]],
+    \\    device const uint* dst_idx [[buffer(4)]],
+    \\    constant GineParams& p [[buffer(5)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint c = gid.x, e = gid.y;
+    \\    if (c >= p.d || e >= p.n_e) return;
+    \\    uint s = src_idx[e], d = dst_idx[e];
+    \\    float val = x[s * p.d + c] + e_proj[e * p.d + c];
+    \\    if (val > 0.0f) {
+    \\        atomic_fetch_add_explicit(&agg[d * p.d + c], val, memory_order_relaxed);
+    \\    }
+    \\}
+    \\
+    \\kernel void vn_logsum_pool_f32(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const float* vn_feat [[buffer(1)]],
+    \\    device const uint* offsets [[buffer(2)]],
+    \\    device float* vn_pool [[buffer(3)]],
+    \\    constant GineParams& p [[buffer(4)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint c = gid.x, m = gid.y;
+    \\    if (c >= p.d || m >= p.n_mols) return;
+    \\    uint a0 = offsets[m], a1 = offsets[m + 1];
+    \\    uint cnt = max(a1 - a0, 1u);
+    \\    float s = 0.0f;
+    \\    for (uint a = a0; a < a1; ++a) s += x[a * p.d + c];
+    \\    float log_n = log(float(cnt));
+    \\    vn_pool[m * p.d + c] = s * (log_n / float(cnt)) + vn_feat[m * p.d + c];
+    \\}
+    \\
+    \\kernel void vn_broadcast_add_f32(
+    \\    device float* x [[buffer(0)]],
+    \\    device const float* vn_add [[buffer(1)]],
+    \\    device const uint* batch_idx [[buffer(2)]],
+    \\    constant GineParams& p [[buffer(3)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint c = gid.x, v = gid.y;
+    \\    if (c >= p.d || v >= p.n_v) return;
+    \\    uint m = batch_idx[v];
+    \\    x[v * p.d + c] += vn_add[m * p.d + c];
+    \\}
+    \\
+    \\kernel void max_pool_batch_f32(
+    \\    device const float* x [[buffer(0)]],
+    \\    device const uint* offsets [[buffer(1)]],
+    \\    device float* out [[buffer(2)]],
+    \\    constant GineParams& p [[buffer(3)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint c = gid.x, m = gid.y;
+    \\    if (c >= p.d || m >= p.n_mols) return;
+    \\    uint a0 = offsets[m], a1 = offsets[m + 1];
+    \\    float mx = x[a0 * p.d + c];
+    \\    for (uint a = a0 + 1; a < a1; ++a) {
+    \\        float v = x[a * p.d + c];
+    \\        if (v > mx) mx = v;
+    \\    }
+    \\    out[m * p.d + c] = mx;
+    \\}
+    \\
+    \\// Batched padded MHA for ChemBERTa: Q,K,V,O are [B * max_seq, heads * head_dim]
+    \\struct PadAttnParams { uint batch; uint max_seq; uint heads; uint head_dim; float scale; };
+    \\kernel void mha_pad_batch_f32(
+    \\    device const float* Q [[buffer(0)]],
+    \\    device const float* K [[buffer(1)]],
+    \\    device const float* V [[buffer(2)]],
+    \\    device const uint* seq_lens [[buffer(3)]],
+    \\    device float* O [[buffer(4)]],
+    \\    constant PadAttnParams& p [[buffer(5)]],
+    \\    uint3 gid [[threadgroup_position_in_grid]],
+    \\    uint3 tid3 [[thread_position_in_threadgroup]],
+    \\    uint3 tg3 [[threads_per_threadgroup]])
+    \\{
+    \\    uint tid = tid3.x;
+    \\    uint tg = tg3.x;
+    \\    uint h = gid.x, qi = gid.y, b = gid.z;
+    \\    if (h >= p.heads || qi >= p.max_seq || b >= p.batch) return;
+    \\    uint valid = seq_lens[b];
+    \\    uint dim = p.heads * p.head_dim;
+    \\    uint boff = b * p.max_seq * dim;
+    \\    if (qi >= valid) {
+    \\        for (uint d = tid; d < p.head_dim; d += tg) O[boff + qi * dim + h * p.head_dim + d] = 0.0f;
+    \\        return;
+    \\    }
+    \\    device const float* qv = Q + boff + qi * dim + h * p.head_dim;
+    \\    threadgroup float scratch[256];
+    \\    float m_max = -1e30f;
+    \\    for (uint j = tid; j < valid; j += tg) {
+    \\        device const float* kv = K + boff + j * dim + h * p.head_dim;
+    \\        float dot = 0.0f;
+    \\        for (uint d = 0; d < p.head_dim; ++d) dot += qv[d] * kv[d];
+    \\        float s = dot * p.scale;
+    \\        if (s > m_max) m_max = s;
+    \\    }
+    \\    scratch[tid] = m_max;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint s = tg / 2; s > 0; s >>= 1) {
+    \\        if (tid < s) scratch[tid] = max(scratch[tid], scratch[tid + s]);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float row_max = scratch[0];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float sum_e = 0.0f;
+    \\    for (uint j = tid; j < valid; j += tg) {
+    \\        device const float* kv = K + boff + j * dim + h * p.head_dim;
+    \\        float dot = 0.0f;
+    \\        for (uint d = 0; d < p.head_dim; ++d) dot += qv[d] * kv[d];
+    \\        sum_e += exp(dot * p.scale - row_max);
+    \\    }
+    \\    scratch[tid] = sum_e;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint s = tg / 2; s > 0; s >>= 1) {
+    \\        if (tid < s) scratch[tid] += scratch[tid + s];
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float inv_sum = (scratch[0] > 0.0f) ? (1.0f / scratch[0]) : 0.0f;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint d = tid; d < p.head_dim; d += tg) {
+    \\        float acc = 0.0f;
+    \\        for (uint j = 0; j < valid; ++j) {
+    \\            device const float* kv = K + boff + j * dim + h * p.head_dim;
+    \\            float dot = 0.0f;
+    \\            for (uint dd = 0; dd < p.head_dim; ++dd) dot += qv[dd] * kv[dd];
+    \\            acc += (exp(dot * p.scale - row_max) * inv_sum) * V[boff + j * dim + h * p.head_dim + d];
+    \\        }
+    \\        O[boff + qi * dim + h * p.head_dim + d] = acc;
+    \\    }
+    \\}
+    \\
+    \\kernel void mean_pool_masked_batch_f32(
+    \\    device const float* X [[buffer(0)]],
+    \\    device const uint* seq_lens [[buffer(1)]],
+    \\    device float* out [[buffer(2)]],
+    \\    constant PadAttnParams& p [[buffer(3)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint dim = p.heads * p.head_dim;
+    \\    uint c = gid.x, b = gid.y;
+    \\    if (c >= dim || b >= p.batch) return;
+    \\    uint valid = max(seq_lens[b], 1u);
+    \\    uint boff = b * p.max_seq * dim;
+    \\    float s = 0.0f;
+    \\    for (uint t = 0; t < valid; ++t) s += X[boff + t * dim + c];
+    \\    out[b * dim + c] = s / float(valid);
+    \\}
+    \\
+    \\kernel void cls_pool_batch_f32(
+    \\    device const float* X [[buffer(0)]],
+    \\    device float* out [[buffer(1)]],
+    \\    constant PadAttnParams& p [[buffer(2)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint dim = p.heads * p.head_dim;
+    \\    uint c = gid.x, b = gid.y;
+    \\    if (c >= dim || b >= p.batch) return;
+    \\    out[b * dim + c] = X[b * p.max_seq * dim + c];
+    \\}
+    \\
+    \\// Monroe GRIT batched sparse graph transformer kernels (zero atomics via CSR incoming edges)
+    \\struct GritParams { uint n_tot; uint e_tot; uint n_mols; uint nh; uint hd; float scale; float clamp; };
+    \\kernel void grit_edge_score_f32(
+    \\    device const float* K [[buffer(0)]],
+    \\    device const float* Q [[buffer(1)]],
+    \\    device const float* e_proj [[buffer(2)]],
+    \\    device const float* aw [[buffer(3)]],
+    \\    device const float* rwpe_bias [[buffer(4)]],
+    \\    device const uint* edge_src [[buffer(5)]],
+    \\    device const uint* edge_dst [[buffer(6)]],
+    \\    device float* w_e [[buffer(7)]],
+    \\    device float* logits [[buffer(8)]],
+    \\    constant GritParams& p [[buffer(9)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint h = gid.x, ei = gid.y;
+    \\    if (h >= p.nh || ei >= p.e_tot) return;
+    \\    uint d = p.nh * p.hd;
+    \\    uint su = edge_src[ei], dv = edge_dst[ei];
+    \\    uint off = h * p.hd;
+    \\    uint e_base = ei * 2 * d + h * 2 * p.hd;
+    \\    float dot_aw = 0.0f;
+    \\    for (uint dd = 0; dd < p.hd; ++dd) {
+    \\        uint c = off + dd;
+    \\        float ew = e_proj[e_base + dd];
+    \\        float eb = e_proj[e_base + p.hd + dd];
+    \\        float raw = K[su * d + c] * Q[dv * d + c] * ew;
+    \\        float sign_v = (raw > 0.0f) ? 1.0f : ((raw < 0.0f) ? -1.0f : 0.0f);
+    \\        float sc = clamp(sign_v * sqrt(fabs(raw) + 1e-9f), -p.clamp, p.clamp) + eb;
+    \\        w_e[ei * d + c] = sc;
+    \\        dot_aw += sc * aw[dd * p.nh + h];
+    \\    }
+    \\    logits[ei * p.nh + h] = clamp(dot_aw * p.scale + rwpe_bias[ei * p.nh + h], -p.clamp, p.clamp);
+    \\}
+    \\
+    \\kernel void grit_agg_csr_f32(
+    \\    device const float* logits [[buffer(0)]],
+    \\    device const float* V [[buffer(1)]],
+    \\    device const float* w_e [[buffer(2)]],
+    \\    device const float* verow [[buffer(3)]],
+    \\    device const float* deg_coef [[buffer(4)]],
+    \\    device const float* log_deg [[buffer(5)]],
+    \\    device const uint* in_row_ptr [[buffer(6)]],
+    \\    device const uint* in_edge_ids [[buffer(7)]],
+    \\    device const uint* edge_src [[buffer(8)]],
+    \\    device float* w_v [[buffer(9)]],
+    \\    constant GritParams& p [[buffer(10)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint h = gid.x, ni = gid.y;
+    \\    if (h >= p.nh || ni >= p.n_tot) return;
+    \\    uint d = p.nh * p.hd;
+    \\    uint off = h * p.hd;
+    \\    uint e0 = in_row_ptr[ni], e1 = in_row_ptr[ni + 1];
+    \\    if (e0 == e1) {
+    \\        for (uint dd = 0; dd < p.hd; ++dd) w_v[ni * d + off + dd] = 0.0f;
+    \\        return;
+    \\    }
+    \\    float mx = -1e30f;
+    \\    for (uint ep = e0; ep < e1; ++ep) {
+    \\        uint ei = in_edge_ids[ep];
+    \\        float l = logits[ei * p.nh + h];
+    \\        if (l > mx) mx = l;
+    \\    }
+    \\    float sum_e = 0.0f;
+    \\    for (uint ep = e0; ep < e1; ++ep) {
+    \\        uint ei = in_edge_ids[ep];
+    \\        sum_e += exp(logits[ei * p.nh + h] - mx);
+    \\    }
+    \\    float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+    \\    float wv_loc[128];
+    \\    float rv_loc[128];
+    \\    for (uint dd = 0; dd < p.hd; ++dd) { wv_loc[dd] = 0.0f; rv_loc[dd] = 0.0f; }
+    \\    for (uint ep = e0; ep < e1; ++ep) {
+    \\        uint ei = in_edge_ids[ep];
+    \\        uint su = edge_src[ei];
+    \\        float a = exp(logits[ei * p.nh + h] - mx) * inv_s;
+    \\        for (uint dd = 0; dd < p.hd; ++dd) {
+    \\            wv_loc[dd] += V[su * d + off + dd] * a;
+    \\            rv_loc[dd] += w_e[ei * d + off + dd] * a;
+    \\        }
+    \\    }
+    \\    float ld = log_deg[ni];
+    \\    for (uint cc = 0; cc < p.hd; ++cc) {
+    \\        float acc = wv_loc[cc];
+    \\        for (uint dd = 0; dd < p.hd; ++dd) {
+    \\            acc += rv_loc[dd] * verow[(dd * p.nh + h) * p.hd + cc];
+    \\        }
+    \\        uint c = off + cc;
+    \\        w_v[ni * d + c] = acc * deg_coef[c * 2] + (acc * ld) * deg_coef[c * 2 + 1];
+    \\    }
+    \\}
+    \\
+    \\kernel void grit_pool_batch_f32(
+    \\    device const float* gate_scores [[buffer(0)]],
+    \\    device const float* val [[buffer(1)]],
+    \\    device const uint* offsets [[buffer(2)]],
+    \\    device float* out [[buffer(3)]],
+    \\    constant GritParams& p [[buffer(4)]],
+    \\    uint2 gid [[thread_position_in_grid]])
+    \\{
+    \\    uint h = gid.x, m = gid.y;
+    \\    if (h >= p.nh || m >= p.n_mols) return;
+    \\    uint d = p.nh * p.hd;
+    \\    uint off = h * p.hd;
+    \\    uint n0 = offsets[m], n1 = offsets[m + 1];
+    \\    float mx = gate_scores[n0 * p.nh + h];
+    \\    for (uint ni = n0 + 1; ni < n1; ++ni) {
+    \\        float s = gate_scores[ni * p.nh + h];
+    \\        if (s > mx) mx = s;
+    \\    }
+    \\    float sum_e = 0.0f;
+    \\    for (uint ni = n0; ni < n1; ++ni) sum_e += exp(gate_scores[ni * p.nh + h] - mx);
+    \\    float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+    \\    for (uint dd = 0; dd < p.hd; ++dd) {
+    \\        float acc = 0.0f;
+    \\        for (uint ni = n0; ni < n1; ++ni) {
+    \\            float a = exp(gate_scores[ni * p.nh + h] - mx) * inv_s;
+    \\            acc += val[ni * d + off + dd] * a;
+    \\        }
+    \\        out[m * d + off + dd] = acc;
+    \\    }
+    \\}
+    \\
 ;
 
 pub const WeightKey = struct {
@@ -1240,6 +1563,208 @@ pub const Batch = struct {
         self.enc.setBuffer(x, 0, 0);
         self.enc.setValue(p, 1);
         self.enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn sigmoid(self: *Batch, x: Buffer, n: usize) void {
+        const nu: u32 = @intCast(n);
+        self.enc.setPipeline(self.ctx.sigmoid_k);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setValue(nu, 1);
+        self.enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn unscale(self: *Batch, x: Buffer, scale: Buffer, mean: Buffer, rows: usize, cols: usize) void {
+        const P = extern struct { rows: u32, cols: u32 };
+        const p: P = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
+        self.enc.setPipeline(self.ctx.unscale_k);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(scale, 0, 1);
+        self.enc.setBuffer(mean, 0, 2);
+        self.enc.setValue(p, 3);
+        self.enc.dispatchThreads(.{ .width = cols, .height = rows }, .{ .width = @min(cols, 32), .height = @min(rows, 8) });
+    }
+
+    pub fn gineSelfScale(self: *Batch, x: Buffer, agg: Buffer, n_v: usize, d: usize, scale_self: f32) void {
+        const P = extern struct { n_v: u32, n_e: u32, n_mols: u32, d: u32, scale_self: f32 };
+        const p: P = .{ .n_v = @intCast(n_v), .n_e = 0, .n_mols = 0, .d = @intCast(d), .scale_self = scale_self };
+        const n = n_v * d;
+        self.enc.setPipeline(self.ctx.gine_self_scale);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(agg, 0, 1);
+        self.enc.setValue(p, 2);
+        self.enc.dispatchThreads(.{ .width = n }, .{ .width = @min(n, 256) });
+    }
+
+    pub fn gineMsgAdd(self: *Batch, agg: Buffer, x: Buffer, e_proj: Buffer, src_idx: Buffer, dst_idx: Buffer, n_e: usize, d: usize) void {
+        if (n_e == 0) return;
+        const P = extern struct { n_v: u32, n_e: u32, n_mols: u32, d: u32, scale_self: f32 };
+        const p: P = .{ .n_v = 0, .n_e = @intCast(n_e), .n_mols = 0, .d = @intCast(d), .scale_self = 0.0 };
+        self.enc.setPipeline(self.ctx.gine_msg_add);
+        self.enc.setBuffer(agg, 0, 0);
+        self.enc.setBuffer(x, 0, 1);
+        self.enc.setBuffer(e_proj, 0, 2);
+        self.enc.setBuffer(src_idx, 0, 3);
+        self.enc.setBuffer(dst_idx, 0, 4);
+        self.enc.setValue(p, 5);
+        self.enc.dispatchThreads(.{ .width = d, .height = n_e }, .{ .width = @min(d, 32), .height = @min(n_e, 8) });
+    }
+
+    pub fn vnLogsumPool(self: *Batch, x: Buffer, vn_feat: Buffer, offsets: Buffer, vn_pool: Buffer, n_mols: usize, d: usize) void {
+        const P = extern struct { n_v: u32, n_e: u32, n_mols: u32, d: u32, scale_self: f32 };
+        const p: P = .{ .n_v = 0, .n_e = 0, .n_mols = @intCast(n_mols), .d = @intCast(d), .scale_self = 0.0 };
+        self.enc.setPipeline(self.ctx.vn_logsum_pool);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(vn_feat, 0, 1);
+        self.enc.setBuffer(offsets, 0, 2);
+        self.enc.setBuffer(vn_pool, 0, 3);
+        self.enc.setValue(p, 4);
+        self.enc.dispatchThreads(.{ .width = d, .height = n_mols }, .{ .width = @min(d, 32), .height = @min(n_mols, 8) });
+    }
+
+    pub fn vnBroadcastAdd(self: *Batch, x: Buffer, vn_add: Buffer, batch_idx: Buffer, n_v: usize, d: usize) void {
+        const P = extern struct { n_v: u32, n_e: u32, n_mols: u32, d: u32, scale_self: f32 };
+        const p: P = .{ .n_v = @intCast(n_v), .n_e = 0, .n_mols = 0, .d = @intCast(d), .scale_self = 0.0 };
+        self.enc.setPipeline(self.ctx.vn_broadcast_add);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(vn_add, 0, 1);
+        self.enc.setBuffer(batch_idx, 0, 2);
+        self.enc.setValue(p, 3);
+        self.enc.dispatchThreads(.{ .width = d, .height = n_v }, .{ .width = @min(d, 32), .height = @min(n_v, 8) });
+    }
+
+    pub fn maxPoolBatch(self: *Batch, x: Buffer, offsets: Buffer, out: Buffer, n_mols: usize, d: usize) void {
+        const P = extern struct { n_v: u32, n_e: u32, n_mols: u32, d: u32, scale_self: f32 };
+        const p: P = .{ .n_v = 0, .n_e = 0, .n_mols = @intCast(n_mols), .d = @intCast(d), .scale_self = 0.0 };
+        self.enc.setPipeline(self.ctx.max_pool_batch);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(offsets, 0, 1);
+        self.enc.setBuffer(out, 0, 2);
+        self.enc.setValue(p, 3);
+        self.enc.dispatchThreads(.{ .width = d, .height = n_mols }, .{ .width = @min(d, 32), .height = @min(n_mols, 8) });
+    }
+
+    pub fn mhaPadBatch(self: *Batch, q: Buffer, k: Buffer, v: Buffer, seq_lens: Buffer, out: Buffer, n_batch: usize, max_seq: usize, heads: usize, head_dim: usize, scale: f32) void {
+        const P = extern struct { batch: u32, max_seq: u32, heads: u32, head_dim: u32, scale: f32 };
+        const p: P = .{ .batch = @intCast(n_batch), .max_seq = @intCast(max_seq), .heads = @intCast(heads), .head_dim = @intCast(head_dim), .scale = scale };
+        const tg: usize = if (max_seq <= 32) 32 else if (max_seq <= 64) 64 else if (max_seq <= 128) 128 else 256;
+        self.enc.setPipeline(self.ctx.mha_pad_batch);
+        self.enc.setBuffer(q, 0, 0);
+        self.enc.setBuffer(k, 0, 1);
+        self.enc.setBuffer(v, 0, 2);
+        self.enc.setBuffer(seq_lens, 0, 3);
+        self.enc.setBuffer(out, 0, 4);
+        self.enc.setValue(p, 5);
+        self.enc.dispatchGroups(.{ .width = heads, .height = max_seq, .depth = n_batch }, .{ .width = tg });
+    }
+
+    pub fn meanPoolMaskedBatch(self: *Batch, x: Buffer, seq_lens: Buffer, out: Buffer, n_batch: usize, max_seq: usize, heads: usize, head_dim: usize) void {
+        const P = extern struct { batch: u32, max_seq: u32, heads: u32, head_dim: u32, scale: f32 };
+        const p: P = .{ .batch = @intCast(n_batch), .max_seq = @intCast(max_seq), .heads = @intCast(heads), .head_dim = @intCast(head_dim), .scale = 0.0 };
+        const dim = heads * head_dim;
+        self.enc.setPipeline(self.ctx.mean_pool_masked_batch);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(seq_lens, 0, 1);
+        self.enc.setBuffer(out, 0, 2);
+        self.enc.setValue(p, 3);
+        self.enc.dispatchThreads(.{ .width = dim, .height = n_batch }, .{ .width = @min(dim, 32), .height = @min(n_batch, 8) });
+    }
+
+    pub fn clsPoolBatch(self: *Batch, x: Buffer, out: Buffer, n_batch: usize, max_seq: usize, heads: usize, head_dim: usize) void {
+        const P = extern struct { batch: u32, max_seq: u32, heads: u32, head_dim: u32, scale: f32 };
+        const p: P = .{ .batch = @intCast(n_batch), .max_seq = @intCast(max_seq), .heads = @intCast(heads), .head_dim = @intCast(head_dim), .scale = 0.0 };
+        const dim = heads * head_dim;
+        self.enc.setPipeline(self.ctx.cls_pool_batch);
+        self.enc.setBuffer(x, 0, 0);
+        self.enc.setBuffer(out, 0, 1);
+        self.enc.setValue(p, 2);
+        self.enc.dispatchThreads(.{ .width = dim, .height = n_batch }, .{ .width = @min(dim, 32), .height = @min(n_batch, 8) });
+    }
+
+    pub fn gritEdgeScore(
+        self: *Batch,
+        k: Buffer,
+        q: Buffer,
+        e_proj: Buffer,
+        aw: Buffer,
+        rwpe_bias: Buffer,
+        edge_src: Buffer,
+        edge_dst: Buffer,
+        w_e: Buffer,
+        logits: Buffer,
+        e_tot: usize,
+        nh: usize,
+        hd: usize,
+        scale: f32,
+        clamp_val: f32,
+    ) void {
+        const P = extern struct { n_tot: u32, e_tot: u32, n_mols: u32, nh: u32, hd: u32, scale: f32, clamp: f32 };
+        const p: P = .{ .n_tot = 0, .e_tot = @intCast(e_tot), .n_mols = 0, .nh = @intCast(nh), .hd = @intCast(hd), .scale = scale, .clamp = clamp_val };
+        self.enc.setPipeline(self.ctx.grit_edge_score);
+        self.enc.setBuffer(k, 0, 0);
+        self.enc.setBuffer(q, 0, 1);
+        self.enc.setBuffer(e_proj, 0, 2);
+        self.enc.setBuffer(aw, 0, 3);
+        self.enc.setBuffer(rwpe_bias, 0, 4);
+        self.enc.setBuffer(edge_src, 0, 5);
+        self.enc.setBuffer(edge_dst, 0, 6);
+        self.enc.setBuffer(w_e, 0, 7);
+        self.enc.setBuffer(logits, 0, 8);
+        self.enc.setValue(p, 9);
+        self.enc.dispatchThreads(.{ .width = nh, .height = e_tot }, .{ .width = @min(nh, 16), .height = @min(e_tot, 16) });
+    }
+
+    pub fn gritAggCsr(
+        self: *Batch,
+        logits: Buffer,
+        v: Buffer,
+        w_e: Buffer,
+        verow: Buffer,
+        deg_coef: Buffer,
+        log_deg: Buffer,
+        in_row_ptr: Buffer,
+        in_edge_ids: Buffer,
+        edge_src: Buffer,
+        w_v: Buffer,
+        n_tot: usize,
+        nh: usize,
+        hd: usize,
+    ) void {
+        const P = extern struct { n_tot: u32, e_tot: u32, n_mols: u32, nh: u32, hd: u32, scale: f32, clamp: f32 };
+        const p: P = .{ .n_tot = @intCast(n_tot), .e_tot = 0, .n_mols = 0, .nh = @intCast(nh), .hd = @intCast(hd), .scale = 0.0, .clamp = 0.0 };
+        self.enc.setPipeline(self.ctx.grit_agg_csr);
+        self.enc.setBuffer(logits, 0, 0);
+        self.enc.setBuffer(v, 0, 1);
+        self.enc.setBuffer(w_e, 0, 2);
+        self.enc.setBuffer(verow, 0, 3);
+        self.enc.setBuffer(deg_coef, 0, 4);
+        self.enc.setBuffer(log_deg, 0, 5);
+        self.enc.setBuffer(in_row_ptr, 0, 6);
+        self.enc.setBuffer(in_edge_ids, 0, 7);
+        self.enc.setBuffer(edge_src, 0, 8);
+        self.enc.setBuffer(w_v, 0, 9);
+        self.enc.setValue(p, 10);
+        self.enc.dispatchThreads(.{ .width = nh, .height = n_tot }, .{ .width = @min(nh, 16), .height = @min(n_tot, 16) });
+    }
+
+    pub fn gritPoolBatch(
+        self: *Batch,
+        gate_scores: Buffer,
+        val: Buffer,
+        offsets: Buffer,
+        out: Buffer,
+        n_mols: usize,
+        nh: usize,
+        hd: usize,
+    ) void {
+        const P = extern struct { n_tot: u32, e_tot: u32, n_mols: u32, nh: u32, hd: u32, scale: f32, clamp: f32 };
+        const p: P = .{ .n_tot = 0, .e_tot = 0, .n_mols = @intCast(n_mols), .nh = @intCast(nh), .hd = @intCast(hd), .scale = 0.0, .clamp = 0.0 };
+        self.enc.setPipeline(self.ctx.grit_pool_batch);
+        self.enc.setBuffer(gate_scores, 0, 0);
+        self.enc.setBuffer(val, 0, 1);
+        self.enc.setBuffer(offsets, 0, 2);
+        self.enc.setBuffer(out, 0, 3);
+        self.enc.setValue(p, 4);
+        self.enc.dispatchThreads(.{ .width = nh, .height = n_mols }, .{ .width = @min(nh, 16), .height = @min(n_mols, 16) });
     }
 
     pub fn splitQkv(self: *Batch, qkv: Buffer, q: Buffer, k: Buffer, v: Buffer, seq: usize, dim: usize) void {
@@ -1515,6 +2040,19 @@ pub const Context = struct {
     batch_pool: Pipeline,
     concat2: Pipeline,
     concat3: Pipeline,
+    sigmoid_k: Pipeline,
+    unscale_k: Pipeline,
+    gine_self_scale: Pipeline,
+    gine_msg_add: Pipeline,
+    vn_logsum_pool: Pipeline,
+    vn_broadcast_add: Pipeline,
+    max_pool_batch: Pipeline,
+    mha_pad_batch: Pipeline,
+    mean_pool_masked_batch: Pipeline,
+    cls_pool_batch: Pipeline,
+    grit_edge_score: Pipeline,
+    grit_agg_csr: Pipeline,
+    grit_pool_batch: Pipeline,
 
     // GPU-resident weight cache & scratch arena
     weight_cache: std.AutoHashMapUnmanaged(WeightKey, Buffer) = .empty,
@@ -1604,6 +2142,19 @@ pub const Context = struct {
             .batch_pool = try makePipeline(dev, lib, "batch_pool_f32", diag),
             .concat2 = try makePipeline(dev, lib, "concat2_f32", diag),
             .concat3 = try makePipeline(dev, lib, "concat3_f32", diag),
+            .sigmoid_k = try makePipeline(dev, lib, "sigmoid_f32", diag),
+            .unscale_k = try makePipeline(dev, lib, "unscale_f32", diag),
+            .gine_self_scale = try makePipeline(dev, lib, "gine_self_scale_f32", diag),
+            .gine_msg_add = try makePipeline(dev, lib, "gine_msg_add_f32", diag),
+            .vn_logsum_pool = try makePipeline(dev, lib, "vn_logsum_pool_f32", diag),
+            .vn_broadcast_add = try makePipeline(dev, lib, "vn_broadcast_add_f32", diag),
+            .max_pool_batch = try makePipeline(dev, lib, "max_pool_batch_f32", diag),
+            .mha_pad_batch = try makePipeline(dev, lib, "mha_pad_batch_f32", diag),
+            .mean_pool_masked_batch = try makePipeline(dev, lib, "mean_pool_masked_batch_f32", diag),
+            .cls_pool_batch = try makePipeline(dev, lib, "cls_pool_batch_f32", diag),
+            .grit_edge_score = try makePipeline(dev, lib, "grit_edge_score_f32", diag),
+            .grit_agg_csr = try makePipeline(dev, lib, "grit_agg_csr_f32", diag),
+            .grit_pool_batch = try makePipeline(dev, lib, "grit_pool_batch_f32", diag),
         };
         const dev_name = nsText(send(fn (Id, Sel) callconv(.c) ?Id)(dev, sel("name")));
         ctx.name_len = @min(dev_name.len, ctx.name_buf.len);
@@ -1667,6 +2218,19 @@ pub const Context = struct {
         self.batch_pool.deinit();
         self.concat2.deinit();
         self.concat3.deinit();
+        self.sigmoid_k.deinit();
+        self.unscale_k.deinit();
+        self.gine_self_scale.deinit();
+        self.gine_msg_add.deinit();
+        self.vn_logsum_pool.deinit();
+        self.vn_broadcast_add.deinit();
+        self.max_pool_batch.deinit();
+        self.mha_pad_batch.deinit();
+        self.mean_pool_masked_batch.deinit();
+        self.cls_pool_batch.deinit();
+        self.grit_edge_score.deinit();
+        self.grit_agg_csr.deinit();
+        self.grit_pool_batch.deinit();
         release(self.library);
         release(self.queue);
         release(self.obj);

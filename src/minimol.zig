@@ -238,15 +238,47 @@ pub const MiniMol = struct {
         self.* = undefined;
     }
 
-    pub fn encodeOne(
+    pub fn encodeBatch(
         self: *const MiniMol,
         eng: *ops.Engine,
         allocator: Allocator,
-        smiles: []const u8,
+        smiles_list: []const []const u8,
         out: []f32,
     ) !void {
-        if (out.len != self.out_dim) return error.InvalidDim;
+        const n_mols = smiles_list.len;
+        if (n_mols == 0) return;
 
+        if (eng.metal_ctx) |*mctx| {
+            return self.encodeBatchMetal(mctx, allocator, smiles_list, out);
+        }
+        for (smiles_list, 0..) |smi, mi| {
+            try self.encodeOne(eng, allocator, smi, out[mi * self.out_dim ..][0..self.out_dim]);
+        }
+    }
+
+    const Feats = struct {
+        n_v: usize,
+        n_e: usize,
+        node_raw: []f32,
+        edge_raw: []f32,
+        edge_src: []u32,
+        edge_dst: []u32,
+        eigvals: []f32,
+        eigvecs: []f32,
+        rwse: []f32,
+
+        fn deinit(self: *Feats, a: Allocator) void {
+            a.free(self.node_raw);
+            a.free(self.edge_raw);
+            a.free(self.edge_src);
+            a.free(self.edge_dst);
+            a.free(self.eigvals);
+            a.free(self.eigvecs);
+            a.free(self.rwse);
+        }
+    };
+
+    fn featurizeOne(self: *const MiniMol, allocator: Allocator, smiles: []const u8) !Feats {
         var mol = try zchem.parseSmiles(allocator, smiles, .{
             .smiles_dialect = .rdkit,
             .remove_hs = true,
@@ -259,7 +291,7 @@ pub const MiniMol = struct {
         const raw_node_dim = self.node_in_dim - self.pe_dim; // 85
 
         const node_raw = try allocator.alloc(f32, n_v * raw_node_dim);
-        defer allocator.free(node_raw);
+        errdefer allocator.free(node_raw);
         @memset(node_raw, 0.0);
 
         const ring_info = try mol.ringInfo();
@@ -270,7 +302,6 @@ pub const MiniMol = struct {
             const row = node_raw[i * raw_node_dim ..][0..raw_node_dim];
             var off: usize = 0;
 
-            // atomic-number one-hot (43 + 1 unknown)
             var a_idx: usize = atom_symbols.len;
             for (atom_symbols, 0..) |s, si| {
                 if (std.mem.eql(u8, s, sym)) {
@@ -282,7 +313,6 @@ pub const MiniMol = struct {
             off += atom_symbols.len + 1;
 
             const zi: usize = if (a.atomic_num >= 1 and a.atomic_num <= mt.group.len) a.atomic_num - 1 else 0;
-            // group one-hot (19 + 1)
             const gval = mt.group[zi];
             var g_idx: usize = mt.group_set.len;
             for (mt.group_set, 0..) |gs, si| {
@@ -294,7 +324,6 @@ pub const MiniMol = struct {
             row[off + g_idx] = 1.0;
             off += mt.group_set.len + 1;
 
-            // period one-hot (7 + 1)
             const pval = mt.period[zi];
             var p_idx: usize = mt.period_set.len;
             for (mt.period_set, 0..) |ps, si| {
@@ -306,7 +335,6 @@ pub const MiniMol = struct {
             row[off + p_idx] = 1.0;
             off += mt.period_set.len + 1;
 
-            // total-valence one-hot (0..6 + 1)
             const v_imp: i32 = @max(@as(i32, a.implicit_hs), 0);
             const v_exp: i32 = if (a.explicit_valence >= 0)
                 @as(i32, a.explicit_valence)
@@ -317,7 +345,6 @@ pub const MiniMol = struct {
             row[off + tv_idx] = 1.0;
             off += 8;
 
-            // 5 float features (offset_carbon=True -> degree - 2)
             const deg: f32 = @floatFromInt(zchem.rdkit_props.totalDegree(&mol, idx));
             row[off + 0] = deg - 2.0;
             row[off + 1] = @floatFromInt(a.formal_charge);
@@ -327,11 +354,11 @@ pub const MiniMol = struct {
         }
 
         const edge_src = try allocator.alloc(u32, n_e);
-        defer allocator.free(edge_src);
+        errdefer allocator.free(edge_src);
         const edge_dst = try allocator.alloc(u32, n_e);
-        defer allocator.free(edge_dst);
+        errdefer allocator.free(edge_dst);
         const edge_raw = try allocator.alloc(f32, n_e * self.edge_in_dim);
-        defer allocator.free(edge_raw);
+        errdefer allocator.free(edge_raw);
         @memset(edge_raw, 0.0);
 
         const bstereo = try zchem.rdkit_props.bondStereo(allocator, &mol);
@@ -374,18 +401,256 @@ pub const MiniMol = struct {
             }
         }
 
-        // Compute RWSE (k=1..16) and Laplacian eigenpairs (num_pos=8)
         const rwse = try allocator.alloc(f32, n_v * self.rw_ksteps);
-        defer allocator.free(rwse);
+        errdefer allocator.free(rwse);
         try computeRwse(allocator, adj, n_v, self.rw_ksteps, rwse);
 
         const eigvals = try allocator.alloc(f32, n_v * self.lap_num_pos);
-        defer allocator.free(eigvals);
+        errdefer allocator.free(eigvals);
         const eigvecs = try allocator.alloc(f32, n_v * self.lap_num_pos);
-        defer allocator.free(eigvecs);
+        errdefer allocator.free(eigvecs);
         try computeLapPe(allocator, adj, n_v, self.lap_num_pos, eigvals, eigvecs);
 
-        return self.encodeFeatures(eng, allocator, node_raw, edge_raw, edge_src, edge_dst, eigvals, eigvecs, rwse, n_v, n_e, out);
+        return .{
+            .n_v = n_v,
+            .n_e = n_e,
+            .node_raw = node_raw,
+            .edge_raw = edge_raw,
+            .edge_src = edge_src,
+            .edge_dst = edge_dst,
+            .eigvals = eigvals,
+            .eigvecs = eigvecs,
+            .rwse = rwse,
+        };
+    }
+
+    fn encodeBatchMetal(
+        self: *const MiniMol,
+        mctx: *ops.metal.Context,
+        allocator: Allocator,
+        smiles_list: []const []const u8,
+        out: []f32,
+    ) !void {
+        const n_mols = smiles_list.len;
+        const raw_node_dim = self.node_in_dim - self.pe_dim;
+        const pe_dim = self.pe_dim;
+        const num_pos = self.lap_num_pos;
+        const hid = self.node_hid_dim;
+
+        // Build super-graph on host once
+        const offsets = try allocator.alloc(u32, n_mols + 1);
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+        var batch_idx: std.ArrayList(u32) = .empty;
+        defer batch_idx.deinit(allocator);
+        var node_raw_all: std.ArrayList(f32) = .empty;
+        defer node_raw_all.deinit(allocator);
+        var edge_raw_all: std.ArrayList(f32) = .empty;
+        defer edge_raw_all.deinit(allocator);
+        var edge_src_all: std.ArrayList(u32) = .empty;
+        defer edge_src_all.deinit(allocator);
+        var edge_dst_all: std.ArrayList(u32) = .empty;
+        defer edge_dst_all.deinit(allocator);
+        var eigvals_all: std.ArrayList(f32) = .empty;
+        defer eigvals_all.deinit(allocator);
+        var eigvecs_all: std.ArrayList(f32) = .empty;
+        defer eigvecs_all.deinit(allocator);
+        var rwse_all: std.ArrayList(f32) = .empty;
+        defer rwse_all.deinit(allocator);
+
+        for (smiles_list, 0..) |smi, mi| {
+            var f = try self.featurizeOne(allocator, smi);
+            defer f.deinit(allocator);
+            const v_off: u32 = @intCast(batch_idx.items.len);
+            try node_raw_all.appendSlice(allocator, f.node_raw);
+            try edge_raw_all.appendSlice(allocator, f.edge_raw);
+            for (f.edge_src) |s| try edge_src_all.append(allocator, s + v_off);
+            for (f.edge_dst) |d| try edge_dst_all.append(allocator, d + v_off);
+            try eigvals_all.appendSlice(allocator, f.eigvals);
+            try eigvecs_all.appendSlice(allocator, f.eigvecs);
+            try rwse_all.appendSlice(allocator, f.rwse);
+            try batch_idx.appendNTimes(allocator, @intCast(mi), f.n_v);
+            offsets[mi + 1] = @intCast(batch_idx.items.len);
+        }
+
+        const n_v = batch_idx.items.len;
+        const n_e = edge_src_all.items.len;
+
+        // Compute PE (LapPE DeepSet + RWSE MLP) on CPU once (tiny matrices, avoids extra CB)
+        var cpu_eng = try ops.Engine.init(allocator, .cpu);
+        defer cpu_eng.deinit();
+        const node_in = try self.computeNodeIn(&cpu_eng, allocator, node_raw_all.items, eigvals_all.items, eigvecs_all.items, rwse_all.items, n_v);
+        defer allocator.free(node_in);
+
+        // Run pre_nn + pre_nn_edges + ALL 16 GINE layers + VirtualNode(logsum) + max_pool in ONE single MTLCommandBuffer!
+        var batch = try mctx.beginBatch();
+        defer batch.deinit();
+
+        const b_node_in = try batch.uploadF32(node_in);
+        const b_offs = try batch.uploadU32(offsets);
+        const b_bidx = try batch.uploadU32(batch_idx.items);
+        const b_src = if (n_e > 0) try batch.uploadU32(edge_src_all.items) else undefined;
+        const b_dst = if (n_e > 0) try batch.uploadU32(edge_dst_all.items) else undefined;
+
+        const b_nh0 = try batch.scratchF32(n_v * 256);
+        const b_feat_a = try batch.scratchF32(n_v * @max(self.out_dim, hid));
+        const b_feat_b = try batch.scratchF32(n_v * @max(self.out_dim, hid));
+        const b_prev = try batch.scratchF32(n_v * @max(self.out_dim, hid));
+        const b_agg = try batch.scratchF32(n_v * @max(self.out_dim, hid));
+        const b_mid = try batch.scratchF32(n_v * @max(self.out_dim, hid));
+        const b_e_feat = try batch.scratchF32(@max(n_e, 1) * self.edge_hid_dim);
+        const b_e_proj = try batch.scratchF32(@max(n_e, 1) * hid);
+
+        const b_vn_feat = try batch.scratchF32(n_mols * hid);
+        const b_vn_pool = try batch.scratchF32(n_mols * hid);
+        const b_vn_h = try batch.scratchF32(n_mols * hid);
+        const b_vn_add = try batch.scratchF32(n_mols * hid);
+        batch.zeroF32(b_vn_feat, n_mols * hid);
+
+        try batch.linearW(b_node_in, self.pre_n0.w, self.pre_n0.b, b_nh0, n_v, 256, self.node_in_dim, false);
+        try batch.layerNormW(b_nh0, self.pre_n0.ln_w.?, self.pre_n0.ln_b.?, b_nh0, n_v, 256, 1e-5);
+        batch.relu(b_nh0, n_v * 256);
+        try batch.linearW(b_nh0, self.pre_n1.w, self.pre_n1.b, b_feat_a, n_v, 128, 256, false);
+        try batch.layerNormW(b_feat_a, self.pre_n1.ln_w.?, self.pre_n1.ln_b.?, b_feat_a, n_v, 128, 1e-5);
+
+        if (n_e > 0) {
+            const b_eraw = try batch.uploadF32(edge_raw_all.items);
+            const b_eh0 = try batch.scratchF32(n_e * 128);
+            try batch.linearW(b_eraw, self.pre_e0.w, self.pre_e0.b, b_eh0, n_e, 128, self.edge_in_dim, false);
+            try batch.layerNormW(b_eh0, self.pre_e0.ln_w.?, self.pre_e0.ln_b.?, b_eh0, n_e, 128, 1e-5);
+            batch.relu(b_eh0, n_e * 128);
+            try batch.linearW(b_eh0, self.pre_e1.w, self.pre_e1.b, b_e_feat, n_e, self.edge_hid_dim, 128, false);
+            try batch.layerNormW(b_e_feat, self.pre_e1.ln_w.?, self.pre_e1.ln_b.?, b_e_feat, n_e, self.edge_hid_dim, 1e-5);
+        }
+
+        _ = raw_node_dim;
+        _ = pe_dim;
+        _ = num_pos;
+        var feat_cur = b_feat_a;
+        var feat_nxt = b_feat_b;
+        var has_prev = false;
+
+        for (self.layers, 0..) |l, li| {
+            const d_in: usize = if (li == 0) 128 else hid;
+            const d_out: usize = if (li == self.num_layers - 1) self.out_dim else hid;
+
+            batch.gineSelfScale(feat_cur, b_agg, n_v, d_in, 1.0 + l.eps);
+            if (n_e > 0) {
+                try batch.linearW(b_e_feat, l.edge_lin_w, l.edge_lin_b, b_e_proj, n_e, d_in, self.edge_hid_dim, false);
+                batch.gineMsgAdd(b_agg, feat_cur, b_e_proj, b_src, b_dst, n_e, d_in);
+            }
+            try batch.linearW(b_agg, l.fc0.w, l.fc0.b, b_mid, n_v, d_in, d_in, false);
+            try batch.layerNormW(b_mid, l.fc0.ln_w.?, l.fc0.ln_b.?, b_mid, n_v, d_in, 1e-5);
+            batch.gelu(b_mid, n_v * d_in);
+            try batch.linearW(b_mid, l.fc1_w, l.fc1_b, feat_nxt, n_v, d_out, d_in, false);
+            try batch.layerNormW(feat_nxt, l.norm_w, l.norm_b, feat_nxt, n_v, d_out, 1e-5);
+            if (li < self.num_layers - 1) {
+                batch.gelu(feat_nxt, n_v * d_out);
+                if (has_prev) {
+                    batch.addInplace(feat_nxt, b_prev, n_v * d_out);
+                }
+                batch.copyF32(b_prev, feat_nxt, n_v * d_out);
+                has_prev = true;
+
+                // VirtualNode(logsum) fully on GPU
+                batch.vnLogsumPool(feat_nxt, b_vn_feat, b_offs, b_vn_pool, n_mols, d_out);
+                const vfc = l.vn_fc.?;
+                try batch.linearW(b_vn_pool, vfc.w, vfc.b, b_vn_h, n_mols, d_out, d_out, false);
+                try batch.layerNormW(b_vn_h, vfc.ln_w.?, vfc.ln_b.?, b_vn_h, n_mols, d_out, 1e-5);
+                batch.gelu(b_vn_h, n_mols * d_out);
+                batch.addInplace(b_vn_feat, b_vn_h, n_mols * d_out);
+                try batch.linearW(b_vn_feat, l.vn_proj_w.?, l.vn_proj_b.?, b_vn_add, n_mols, d_out, d_out, false);
+                batch.vnBroadcastAdd(feat_nxt, b_vn_add, b_bidx, n_v, d_out);
+            }
+            const tmp = feat_cur;
+            feat_cur = feat_nxt;
+            feat_nxt = tmp;
+        }
+
+        const b_out = try batch.scratchF32(n_mols * self.out_dim);
+        batch.maxPoolBatch(feat_cur, b_offs, b_out, n_mols, self.out_dim);
+        try batch.commitAndWait();
+        @memcpy(out[0 .. n_mols * self.out_dim], b_out.slice(f32)[0 .. n_mols * self.out_dim]);
+    }
+
+    fn computeNodeIn(
+        self: *const MiniMol,
+        eng: *ops.Engine,
+        allocator: Allocator,
+        node_raw: []const f32,
+        eigvals: []const f32,
+        eigvecs: []const f32,
+        rwse: []const f32,
+        n_v: usize,
+    ) ![]f32 {
+        const raw_node_dim = self.node_in_dim - self.pe_dim;
+        const pe_dim = self.pe_dim;
+        const num_pos = self.lap_num_pos;
+
+        const la_in = try allocator.alloc(f32, n_v * num_pos * 2);
+        defer allocator.free(la_in);
+        for (0..n_v * num_pos) |i| {
+            const ev = eigvecs[i];
+            const ea = eigvals[i];
+            la_in[2 * i + 0] = if (std.math.isFinite(ev)) ev else 0.0;
+            la_in[2 * i + 1] = if (std.math.isFinite(ea)) ea else 0.0;
+        }
+        const la_h0 = try allocator.alloc(f32, n_v * num_pos * 64);
+        defer allocator.free(la_h0);
+        const la_h1 = try allocator.alloc(f32, n_v * num_pos * 64);
+        defer allocator.free(la_h1);
+        try eng.linear(la_in, self.la_in_w, self.la_in_b, la_h0, n_v * num_pos, 64, 2, false);
+        try eng.linear(la_h0, self.la_fc0_w, self.la_fc0_b, la_h1, n_v * num_pos, 64, 64, false);
+        eng.reluInplace(la_h1);
+        try eng.linear(la_h1, self.la_fc1_w, self.la_fc1_b, la_h0, n_v * num_pos, 64, 64, false);
+
+        const la_sum = try allocator.alloc(f32, n_v * 64);
+        defer allocator.free(la_sum);
+        @memset(la_sum, 0.0);
+        for (0..n_v) |v| {
+            for (0..num_pos) |k| {
+                if (!std.math.isFinite(eigvecs[v * num_pos + k]) or !std.math.isFinite(eigvals[v * num_pos + k])) continue;
+                ops.addInplace(la_sum[v * 64 ..][0..64], la_h0[(v * num_pos + k) * 64 ..][0..64]);
+            }
+        }
+        const la_out = try allocator.alloc(f32, n_v * pe_dim);
+        defer allocator.free(la_out);
+        try eng.linear(la_sum, self.la_post_w, self.la_post_b, la_out, n_v, pe_dim, 64, false);
+
+        const rw_n = try allocator.alloc(f32, n_v * self.rw_ksteps);
+        defer allocator.free(rw_n);
+        eng.layerNorm(rwse, self.rw_first_ln_w, self.rw_first_ln_b, rw_n, n_v, self.rw_ksteps, 1e-5);
+        const rw_h = try allocator.alloc(f32, n_v * 64);
+        defer allocator.free(rw_h);
+        try eng.linear(rw_n, self.rw_fc0.w, self.rw_fc0.b, rw_h, n_v, 64, self.rw_ksteps, false);
+        eng.layerNorm(rw_h, self.rw_fc0.ln_w.?, self.rw_fc0.ln_b.?, rw_h, n_v, 64, 1e-5);
+        eng.reluInplace(rw_h);
+        const rw_out = try allocator.alloc(f32, n_v * pe_dim);
+        defer allocator.free(rw_out);
+        try eng.linear(rw_h, self.rw_fc1.w, self.rw_fc1.b, rw_out, n_v, pe_dim, 64, false);
+        eng.layerNorm(rw_out, self.rw_fc1.ln_w.?, self.rw_fc1.ln_b.?, rw_out, n_v, pe_dim, 1e-5);
+        eng.reluInplace(rw_out);
+
+        const node_in = try allocator.alloc(f32, n_v * self.node_in_dim);
+        for (0..n_v) |v| {
+            const dst = node_in[v * self.node_in_dim ..][0..self.node_in_dim];
+            for (0..pe_dim) |c| dst[c] = la_out[v * pe_dim + c] + rw_out[v * pe_dim + c];
+            @memcpy(dst[pe_dim..][0..raw_node_dim], node_raw[v * raw_node_dim ..][0..raw_node_dim]);
+        }
+        return node_in;
+    }
+
+    pub fn encodeOne(
+        self: *const MiniMol,
+        eng: *ops.Engine,
+        allocator: Allocator,
+        smiles: []const u8,
+        out: []f32,
+    ) !void {
+        if (out.len != self.out_dim) return error.InvalidDim;
+        var f = try self.featurizeOne(allocator, smiles);
+        defer f.deinit(allocator);
+        return self.encodeFeatures(eng, allocator, f.node_raw, f.edge_raw, f.edge_src, f.edge_dst, f.eigvals, f.eigvecs, f.rwse, f.n_v, f.n_e, out);
     }
 
     /// Encode precomputed MiniMol features (also used by oracle parity check against SciPy eigvecs).

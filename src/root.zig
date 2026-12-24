@@ -12,6 +12,7 @@ pub const conformer = @import("conformer.zig");
 pub const baby_omni = @import("baby_omni.zig");
 pub const minimol = @import("minimol.zig");
 pub const minimol_tables = @import("minimol_tables.zig");
+pub const admet_ai = @import("admet_ai.zig");
 pub const chemberta = @import("chemberta.zig");
 pub const molformer = @import("molformer.zig");
 pub const unimol = @import("unimol.zig");

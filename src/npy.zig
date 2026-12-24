@@ -46,27 +46,36 @@ pub fn writeNpyF32(
     try file.writeStreamingAll(io, std.mem.sliceAsBytes(data));
 }
 
-/// Writes a row-major `[rows, cols]` f32 matrix as CSV with optional ID column.
-pub fn writeCsvF32(
+/// Writes a row-major `[rows, cols]` f32 matrix as CSV with optional ID column and custom column names.
+pub fn writeCsvF32Named(
     allocator: Allocator,
     io: std.Io,
     path: []const u8,
     ids: []const []const u8,
+    col_names: ?[]const []const u8,
     data: []const f32,
     rows: usize,
     cols: usize,
 ) !void {
     if (data.len != rows * cols) return error.ShapeMismatch;
     if (ids.len != rows) return error.ShapeMismatch;
+    if (col_names) |cn| if (cn.len != cols) return error.ShapeMismatch;
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     try out.appendSlice(allocator, "id");
     var num_buf: [64]u8 = undefined;
-    for (0..cols) |j| {
-        const s = try std.fmt.bufPrint(&num_buf, ",dim_{d}", .{j});
-        try out.appendSlice(allocator, s);
+    if (col_names) |cn| {
+        for (cn) |name| {
+            try out.append(allocator, ',');
+            try out.appendSlice(allocator, name);
+        }
+    } else {
+        for (0..cols) |j| {
+            const s = try std.fmt.bufPrint(&num_buf, ",dim_{d}", .{j});
+            try out.appendSlice(allocator, s);
+        }
     }
     try out.append(allocator, '\n');
 
@@ -94,6 +103,19 @@ pub fn writeCsvF32(
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, out.items);
+}
+
+/// Writes a row-major `[rows, cols]` f32 matrix as CSV with optional ID column.
+pub fn writeCsvF32(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    ids: []const []const u8,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+) !void {
+    return writeCsvF32Named(allocator, io, path, ids, null, data, rows, cols);
 }
 
 test "npy roundtrip header alignment" {

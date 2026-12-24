@@ -17,11 +17,12 @@ def export_chemberta(src_dir: Path, dst: Path) -> None:
 
     tensors: dict[str, torch.Tensor] = {}
     for k, v in sd.items():
-        if not k.startswith("roberta."):
-            continue
-        if k.endswith("position_ids"):
-            continue
-        tensors[k] = v.detach().to(torch.float32).contiguous()
+        if k.startswith("roberta."):
+            if k.endswith("position_ids"):
+                continue
+            tensors[k] = v.detach().to(torch.float32).contiguous()
+        elif k.startswith("regression.") or k in ("norm_mean", "norm_std"):
+            tensors[k] = v.detach().to(torch.float32).contiguous()
 
     # Pack vocab ordered by id as newline-separated string for self-contained loading if desired.
     vocab = tok["model"]["vocab"]
@@ -44,6 +45,7 @@ def export_chemberta(src_dir: Path, dst: Path) -> None:
         "sep_token_id": str(vocab["[SEP]"]),
         "unk_token_id": str(vocab["[UNK]"]),
         "tok_pad_id": str(vocab["[PAD]"]),
+        "num_mtr_tasks": str(tensors["norm_mean"].shape[0]) if "norm_mean" in tensors else "0",
         "vocab_json": json.dumps(inv, separators=(",", ":")),
     }
     dst.parent.mkdir(parents=True, exist_ok=True)

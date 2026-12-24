@@ -556,6 +556,348 @@ pub const Monroe = struct {
         self.* = undefined;
     }
 
+    /// Encode a batch of `GraphInput`s into `out` (`[graphs.len, hidden_dim]`).
+    /// On Metal, builds a single super-graph with CSR incoming edges and executes
+    /// ALL 10 GRIT layers + BatchNorm1d + gated attention pooling in one `MTLCommandBuffer`.
+    pub fn encodeGraphsBatch(
+        self: *const Monroe,
+        eng: *ops.Engine,
+        allocator: Allocator,
+        graphs: []const GraphInput,
+        out: []f32,
+    ) !void {
+        const n_mols = graphs.len;
+        if (n_mols == 0) return;
+        const d = self.hidden_dim;
+        if (eng.metal_ctx) |*mctx| {
+            return self.encodeGraphsBatchMetal(mctx, allocator, graphs, out);
+        }
+        for (graphs, 0..) |*g, mi| {
+            try self.encodeGraph(eng, allocator, g, out[mi * d ..][0..d]);
+        }
+    }
+
+    const BuiltGraph = struct {
+        n_tot: usize,
+        e_tot: usize,
+        log_deg: []f32,
+        rrwp_edge: []f32,
+        edge_src: []u32,
+        edge_dst: []u32,
+        x_cat: []f32,
+        e_cat: []f32,
+
+        fn deinit(self: *BuiltGraph, a: Allocator) void {
+            a.free(self.log_deg);
+            a.free(self.rrwp_edge);
+            a.free(self.edge_src);
+            a.free(self.edge_dst);
+            a.free(self.x_cat);
+            a.free(self.e_cat);
+        }
+    };
+
+    fn buildInputs(self: *const Monroe, allocator: Allocator, g: *const GraphInput) !BuiltGraph {
+        const n_real = g.n_nodes;
+        const e_real = g.edge_src.len;
+        const n_tot = n_real + 1;
+        const e_tot = e_real + 2 * n_real;
+        const emb_d = self.emb_dim;
+        const wl = self.walk_len;
+        const rbf_d = self.rbf_dim;
+
+        const adj = try allocator.alloc(f32, n_real * n_real);
+        defer allocator.free(adj);
+        @memset(adj, 0.0);
+        for (0..n_real) |i| adj[i * n_real + i] = 1.0;
+        for (0..e_real) |ei| {
+            if (g.edge_codes[ei][2] == 4) continue;
+            const u = g.edge_src[ei];
+            const v = g.edge_dst[ei];
+            adj[u * n_real + v] = 1.0;
+            adj[v * n_real + u] = 1.0;
+        }
+        const log_deg = try allocator.alloc(f32, n_tot);
+        errdefer allocator.free(log_deg);
+        const trans = try allocator.alloc(f32, n_real * n_real);
+        defer allocator.free(trans);
+        for (0..n_real) |i| {
+            var deg: f32 = 0.0;
+            for (0..n_real) |j| deg += adj[i * n_real + j];
+            log_deg[i] = @log(deg + 1.0);
+            const inv = 1.0 / deg;
+            for (0..n_real) |j| trans[i * n_real + j] = adj[i * n_real + j] * inv;
+        }
+        log_deg[n_real] = 0.0;
+
+        const rrwp_node = try allocator.alloc(f32, n_tot * wl);
+        defer allocator.free(rrwp_node);
+        @memset(rrwp_node, 0.0);
+        const rrwp_edge = try allocator.alloc(f32, e_tot * wl);
+        errdefer allocator.free(rrwp_edge);
+        @memset(rrwp_edge, 0.0);
+
+        const cur = try allocator.alloc(f32, n_real * n_real);
+        defer allocator.free(cur);
+        const nxt = try allocator.alloc(f32, n_real * n_real);
+        defer allocator.free(nxt);
+        @memcpy(cur, trans);
+        for (0..wl) |w| {
+            for (0..n_real) |i| rrwp_node[i * wl + w] = cur[i * n_real + i];
+            for (0..e_real) |ei| {
+                const u = g.edge_src[ei];
+                const v = g.edge_dst[ei];
+                rrwp_edge[ei * wl + w] = 0.5 * (cur[u * n_real + v] + cur[v * n_real + u]);
+            }
+            if (w + 1 < wl) {
+                for (0..n_real) |i| {
+                    for (0..n_real) |j| {
+                        var acc: f32 = 0.0;
+                        for (0..n_real) |kk| acc = @mulAdd(f32, cur[i * n_real + kk], trans[kk * n_real + j], acc);
+                        nxt[i * n_real + j] = acc;
+                    }
+                }
+                @memcpy(cur, nxt);
+            }
+        }
+
+        const edge_src = try allocator.alloc(u32, e_tot);
+        errdefer allocator.free(edge_src);
+        const edge_dst = try allocator.alloc(u32, e_tot);
+        errdefer allocator.free(edge_dst);
+        @memcpy(edge_src[0..e_real], g.edge_src);
+        @memcpy(edge_dst[0..e_real], g.edge_dst);
+        for (0..n_real) |i| {
+            edge_src[e_real + i] = @intCast(i);
+            edge_dst[e_real + i] = @intCast(n_real);
+            edge_src[e_real + n_real + i] = @intCast(n_real);
+            edge_dst[e_real + n_real + i] = @intCast(i);
+        }
+
+        const node_in_dim = emb_d + 8 * rbf_d + wl;
+        const x_cat = try allocator.alloc(f32, n_tot * node_in_dim);
+        errdefer allocator.free(x_cat);
+        @memset(x_cat, 0.0);
+        const missing_cols = [_]usize{ 1, 2, 4 };
+        for (0..n_real) |i| {
+            const row = x_cat[i * node_in_dim ..][0..node_in_dim];
+            for (0..11) |fi| {
+                const code = @as(usize, g.node_codes[i][fi]);
+                ops.addInplace(row[0..emb_d], self.node_oh[fi][code * emb_d ..][0..emb_d]);
+            }
+            var nf = g.node_float[i];
+            for (missing_cols, 0..) |col, mi| {
+                if (nf[col] == 0.0) nf[col] = self.missing_fill[mi];
+            }
+            for (0..8) |fi| {
+                const val = nf[fi];
+                const gamma = self.node_rbf_gammas[fi];
+                const centers = self.node_rbf_centers[fi * rbf_d ..][0..rbf_d];
+                const dst = row[emb_d + fi * rbf_d ..][0..rbf_d];
+                for (0..rbf_d) |r| {
+                    const diff = val - centers[r];
+                    dst[r] = @exp(-gamma * diff * diff);
+                }
+            }
+            @memcpy(row[emb_d + 8 * rbf_d ..][0..wl], rrwp_node[i * wl ..][0..wl]);
+        }
+        {
+            const vn_row = x_cat[n_real * node_in_dim ..][0..node_in_dim];
+            for (0..11) |fi| {
+                const oov = self.node_oh_n[fi] - 1;
+                ops.addInplace(vn_row[0..emb_d], self.node_oh[fi][oov * emb_d ..][0..emb_d]);
+            }
+        }
+
+        const edge_in_dim = emb_d + rbf_d + wl;
+        const e_cat = try allocator.alloc(f32, e_tot * edge_in_dim);
+        errdefer allocator.free(e_cat);
+        @memset(e_cat, 0.0);
+        for (0..e_tot) |ei| {
+            const row = e_cat[ei * edge_in_dim ..][0..edge_in_dim];
+            if (ei < e_real) {
+                for (0..4) |fi| {
+                    const code = @as(usize, g.edge_codes[ei][fi]);
+                    ops.addInplace(row[0..emb_d], self.edge_oh[fi][code * emb_d ..][0..emb_d]);
+                }
+            } else {
+                for (0..4) |fi| {
+                    const oov = self.edge_oh_n[fi] - 1;
+                    ops.addInplace(row[0..emb_d], self.edge_oh[fi][oov * emb_d ..][0..emb_d]);
+                }
+            }
+            if (!(self.zero_vn_edge_rbf and ei >= e_real)) {
+                const su = edge_src[ei];
+                const dv = edge_dst[ei];
+                const pu: [3]f32 = if (su < n_real) g.pos[su] else .{ 0, 0, 0 };
+                const pv: [3]f32 = if (dv < n_real) g.pos[dv] else .{ 0, 0, 0 };
+                const dx = pu[0] - pv[0];
+                const dy = pu[1] - pv[1];
+                const dz = pu[2] - pv[2];
+                const dist = @sqrt(dx * dx + dy * dy + dz * dz);
+                const dst = row[emb_d .. emb_d + rbf_d];
+                for (0..rbf_d) |r| {
+                    const diff = dist - self.edge_rbf_centers[r];
+                    dst[r] = @exp(-self.edge_rbf_gamma * diff * diff);
+                }
+            }
+            @memcpy(row[emb_d + rbf_d ..][0..wl], rrwp_edge[ei * wl ..][0..wl]);
+        }
+
+        return .{
+            .n_tot = n_tot,
+            .e_tot = e_tot,
+            .log_deg = log_deg,
+            .rrwp_edge = rrwp_edge,
+            .edge_src = edge_src,
+            .edge_dst = edge_dst,
+            .x_cat = x_cat,
+            .e_cat = e_cat,
+        };
+    }
+
+    fn encodeGraphsBatchMetal(
+        self: *const Monroe,
+        mctx: *ops.metal.Context,
+        allocator: Allocator,
+        graphs: []const GraphInput,
+        out: []f32,
+    ) !void {
+        const n_mols = graphs.len;
+        const d = self.hidden_dim;
+        const nh = self.num_heads;
+        const hd = self.head_dim;
+        const emb_d = self.emb_dim;
+        const wl = self.walk_len;
+        const rbf_d = self.rbf_dim;
+        const node_in_dim = emb_d + 8 * rbf_d + wl;
+        const edge_in_dim = emb_d + rbf_d + wl;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+        const offsets = try allocator.alloc(u32, n_mols + 1);
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+
+        var x_cat_all: std.ArrayList(f32) = .empty;
+        defer x_cat_all.deinit(allocator);
+        var e_cat_all: std.ArrayList(f32) = .empty;
+        defer e_cat_all.deinit(allocator);
+        var rrwp_all: std.ArrayList(f32) = .empty;
+        defer rrwp_all.deinit(allocator);
+        var log_deg_all: std.ArrayList(f32) = .empty;
+        defer log_deg_all.deinit(allocator);
+        var edge_src_all: std.ArrayList(u32) = .empty;
+        defer edge_src_all.deinit(allocator);
+        var edge_dst_all: std.ArrayList(u32) = .empty;
+        defer edge_dst_all.deinit(allocator);
+
+        for (graphs, 0..) |*g, mi| {
+            var bg = try self.buildInputs(allocator, g);
+            defer bg.deinit(allocator);
+            const n_off: u32 = @intCast(log_deg_all.items.len);
+            try x_cat_all.appendSlice(allocator, bg.x_cat);
+            try e_cat_all.appendSlice(allocator, bg.e_cat);
+            try rrwp_all.appendSlice(allocator, bg.rrwp_edge);
+            try log_deg_all.appendSlice(allocator, bg.log_deg);
+            for (bg.edge_src) |s| try edge_src_all.append(allocator, s + n_off);
+            for (bg.edge_dst) |dst| try edge_dst_all.append(allocator, dst + n_off);
+            offsets[mi + 1] = @intCast(log_deg_all.items.len);
+        }
+
+        const n_tot = log_deg_all.items.len;
+        const e_tot = edge_src_all.items.len;
+
+        // Build CSR incoming-edge index per destination node (deterministic, zero-atomic!)
+        const counts = try allocator.alloc(u32, n_tot);
+        defer allocator.free(counts);
+        @memset(counts, 0);
+        for (edge_dst_all.items) |dv| counts[dv] += 1;
+
+        const in_row_ptr = try allocator.alloc(u32, n_tot + 1);
+        defer allocator.free(in_row_ptr);
+        in_row_ptr[0] = 0;
+        for (0..n_tot) |ni| in_row_ptr[ni + 1] = in_row_ptr[ni] + counts[ni];
+
+        const cursor = try allocator.alloc(u32, n_tot);
+        defer allocator.free(cursor);
+        @memcpy(cursor, in_row_ptr[0..n_tot]);
+        const in_edge_ids = try allocator.alloc(u32, e_tot);
+        defer allocator.free(in_edge_ids);
+        for (edge_dst_all.items, 0..) |dv, ei| {
+            in_edge_ids[cursor[dv]] = @intCast(ei);
+            cursor[dv] += 1;
+        }
+
+        // Single MTLCommandBuffer for ALL molecules and ALL 10 GRIT layers!
+        var batch = try mctx.beginBatch();
+        defer batch.deinit();
+
+        const b_x_cat = try batch.uploadF32(x_cat_all.items);
+        const b_e_cat = try batch.uploadF32(e_cat_all.items);
+        const b_rrwp = try batch.uploadF32(rrwp_all.items);
+        const b_log_deg = try batch.uploadF32(log_deg_all.items);
+        const b_edge_src = try batch.uploadU32(edge_src_all.items);
+        const b_edge_dst = try batch.uploadU32(edge_dst_all.items);
+        const b_in_ptr = try batch.uploadU32(in_row_ptr);
+        const b_in_eids = try batch.uploadU32(in_edge_ids);
+        const b_offs = try batch.uploadU32(offsets);
+
+        const b_x = try batch.scratchF32(n_tot * d);
+        const b_e = try batch.scratchF32(e_tot * d);
+        const b_rwpe_bias = try batch.scratchF32(e_tot * nh);
+        const b_q = try batch.scratchF32(n_tot * d);
+        const b_k = try batch.scratchF32(n_tot * d);
+        const b_v = try batch.scratchF32(n_tot * d);
+        const b_e_proj = try batch.scratchF32(e_tot * 2 * d);
+        const b_w_e = try batch.scratchF32(e_tot * d);
+        const b_logits = try batch.scratchF32(e_tot * nh);
+        const b_w_v = try batch.scratchF32(n_tot * d);
+        const b_h_tmp = try batch.scratchF32(n_tot * d);
+        const b_e_tmp = try batch.scratchF32(e_tot * d);
+        const b_ffn_h = try batch.scratchF32(n_tot * 2 * d);
+
+        try batch.linearW(b_x_cat, self.node_proj_w, self.node_proj_b, b_x, n_tot, d, node_in_dim, false);
+        try batch.linearW(b_e_cat, self.edge_proj_w, self.edge_proj_b, b_e, e_tot, d, edge_in_dim, false);
+        try batch.linearW(b_rrwp, self.rwpe_bias_w, null, b_rwpe_bias, e_tot, nh, wl, false);
+
+        for (self.layers) |l| {
+            try batch.linearW(b_x, l.q_w, l.q_b, b_q, n_tot, d, d, false);
+            try batch.linearW(b_x, l.k_w, l.k_b, b_k, n_tot, d, d, false);
+            try batch.linearW(b_x, l.v_w, l.v_b, b_v, n_tot, d, d, false);
+            try batch.linearW(b_e, l.e_w, l.e_b, b_e_proj, e_tot, 2 * d, d, false);
+
+            const b_aw = try batch.weight(l.aw);
+            const b_verow = try batch.weight(l.verow);
+            const b_deg = try batch.weight(l.deg_coef);
+            batch.gritEdgeScore(b_k, b_q, b_e_proj, b_aw, b_rwpe_bias, b_edge_src, b_edge_dst, b_w_e, b_logits, e_tot, nh, hd, scale, self.clamp);
+            batch.gritAggCsr(b_logits, b_v, b_w_e, b_verow, b_deg, b_log_deg, b_in_ptr, b_in_eids, b_edge_src, b_w_v, n_tot, nh, hd);
+
+            try batch.linearW(b_w_v, l.o_h_w, l.o_h_b, b_h_tmp, n_tot, d, d, false);
+            batch.addInplace(b_x, b_h_tmp, n_tot * d);
+            batch.batchNormInfer(b_x, try batch.weight(l.bn1_h.w), try batch.weight(l.bn1_h.b), try batch.weight(l.bn1_h.rm), try batch.weight(l.bn1_h.rv), n_tot, d, self.bn_eps);
+
+            try batch.linearW(b_w_e, l.o_e_w, l.o_e_b, b_e_tmp, e_tot, d, d, false);
+            batch.addInplace(b_e, b_e_tmp, e_tot * d);
+            batch.batchNormInfer(b_e, try batch.weight(l.bn1_e.w), try batch.weight(l.bn1_e.b), try batch.weight(l.bn1_e.rm), try batch.weight(l.bn1_e.rv), e_tot, d, self.bn_eps);
+
+            try batch.linearW(b_x, l.ffn1_w, l.ffn1_b, b_ffn_h, n_tot, 2 * d, d, false);
+            batch.relu(b_ffn_h, n_tot * 2 * d);
+            try batch.linearW(b_ffn_h, l.ffn2_w, l.ffn2_b, b_h_tmp, n_tot, d, 2 * d, false);
+            batch.addInplace(b_x, b_h_tmp, n_tot * d);
+            batch.batchNormInfer(b_x, try batch.weight(l.bn2_h.w), try batch.weight(l.bn2_h.b), try batch.weight(l.bn2_h.rm), try batch.weight(l.bn2_h.rv), n_tot, d, self.bn_eps);
+        }
+
+        const b_gate = try batch.scratchF32(n_tot * nh);
+        const b_val = try batch.scratchF32(n_tot * d);
+        const b_out = try batch.scratchF32(n_mols * d);
+        try batch.linearW(b_x, self.pool_gate_w, self.pool_gate_b, b_gate, n_tot, nh, d, false);
+        try batch.linearW(b_x, self.pool_val_w, null, b_val, n_tot, d, d, false);
+        batch.gritPoolBatch(b_gate, b_val, b_offs, b_out, n_mols, nh, hd);
+
+        try batch.commitAndWait();
+        @memcpy(out[0 .. n_mols * d], b_out.slice(f32)[0 .. n_mols * d]);
+    }
+
     /// Encode a pre-built `GraphInput` (real nodes & edges before virtual node addition).
     pub fn encodeGraph(
         self: *const Monroe,
@@ -565,6 +907,10 @@ pub const Monroe = struct {
         out: []f32,
     ) !void {
         if (out.len != self.hidden_dim) return error.InvalidDim;
+        if (eng.metal_ctx) |*mctx| {
+            const arr = [_]GraphInput{g.*};
+            return self.encodeGraphsBatchMetal(mctx, allocator, &arr, out);
+        }
         const n_real = g.n_nodes;
         const e_real = g.edge_src.len;
         const n_tot = n_real + 1; // +1 virtual node
