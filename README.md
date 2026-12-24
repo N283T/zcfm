@@ -28,7 +28,7 @@ Pure-Zig 0.17.1 inference suite for **8 Chemical Foundation Models (CFMs)** and 
 
 ## Build
 
-Requires Zig **0.17.1** and a sibling checkout of [`zchem`](https://github.com/N283T/zchem) at `../zchem`.
+Requires Zig **0.17.1** (`build.zig.zon` fetches the pinned public [`N283T/zchem`](https://github.com/N283T/zchem) dependency automatically). **Platform focus:** GPU acceleration and kernel tuning currently prioritize **macOS / Apple Silicon (Metal)**; the CPU backend runs cross-platform.
 
 ```bash
 zig build -Doptimize=ReleaseFast
