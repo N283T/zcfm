@@ -1,0 +1,21 @@
+{
+  "title": "zcfm",
+  "description": "<p>Standalone pure-Zig chemical foundation model embedding and ADMET prediction engine supporting Baby-Omni, CheMeleon, MiniMol, ChemBERTa-77M-MTR, MoLFormer-XL, Uni-Mol, Uni-Mol2, Monroe, and ADMET-AI on Apple Metal and CPU.</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "cheminformatics",
+    "foundation-models",
+    "admet",
+    "apple-metal",
+    "zig"
+  ]
+}
