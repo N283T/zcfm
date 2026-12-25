@@ -248,7 +248,7 @@ pub const MiniMol = struct {
         const n_mols = smiles_list.len;
         if (n_mols == 0) return;
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeBatchMetal(mctx, allocator, smiles_list, out);
         }
         for (smiles_list, 0..) |smi, mi| {
@@ -426,7 +426,7 @@ pub const MiniMol = struct {
 
     fn encodeBatchMetal(
         self: *const MiniMol,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         smiles_list: []const []const u8,
         out: []f32,
@@ -570,7 +570,7 @@ pub const MiniMol = struct {
         const b_out = try batch.scratchF32(n_mols * self.out_dim);
         batch.maxPoolBatch(feat_cur, b_offs, b_out, n_mols, self.out_dim);
         try batch.commitAndWait();
-        @memcpy(out[0 .. n_mols * self.out_dim], b_out.slice(f32)[0 .. n_mols * self.out_dim]);
+        try batch.downloadF32(b_out, out[0 .. n_mols * self.out_dim]);
     }
 
     fn computeNodeIn(
@@ -730,7 +730,7 @@ pub const MiniMol = struct {
         }
 
         // Dispatch full pre_nn + 16 GINE layers + virtual node on Metal if active
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeGnnMetal(mctx, allocator, node_in, edge_raw, edge_src, edge_dst, n_v, n_e, out);
         }
 
@@ -854,7 +854,7 @@ pub const MiniMol = struct {
 
     fn encodeGnnMetal(
         self: *const MiniMol,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         node_in: []const f32,
         edge_raw: []const f32,
@@ -893,7 +893,7 @@ pub const MiniMol = struct {
         }
 
         // Precompute all edge projections for all layers on GPU in one shot!
-        var b_e_projs: [16]ops.metal.Buffer = undefined;
+        var b_e_projs: [16]ops.gpu.Buffer = undefined;
         if (n_e > 0) {
             for (self.layers, 0..) |l, li| {
                 const d_in: usize = if (li == 0) 128 else hid;
@@ -908,7 +908,18 @@ pub const MiniMol = struct {
         defer allocator.free(feat_cur);
         const feat_prev = try allocator.alloc(f32, n_v * max_d);
         defer allocator.free(feat_prev);
-        @memcpy(feat_cur[0 .. n_v * 128], b_feat.slice(f32)[0 .. n_v * 128]);
+        try batch.downloadF32(b_feat, feat_cur[0 .. n_v * 128]);
+        var host_e_projs: [16][]f32 = @splat(&.{});
+        defer for (0..self.layers.len) |li| {
+            if (host_e_projs[li].len > 0) allocator.free(host_e_projs[li]);
+        };
+        if (n_e > 0) {
+            for (0..self.layers.len) |li| {
+                const d_in: usize = if (li == 0) 128 else hid;
+                host_e_projs[li] = try allocator.alloc(f32, n_e * d_in);
+                try batch.downloadF32(b_e_projs[li], host_e_projs[li]);
+            }
+        }
         var has_prev = false;
 
         const vn_feat = try allocator.alloc(f32, hid);
@@ -930,7 +941,7 @@ pub const MiniMol = struct {
             const scale_self = 1.0 + l.eps;
             for (0..n_v * d_in) |idx| agg[idx] = feat_cur[idx] * scale_self;
             if (n_e > 0) {
-                const ep_all = b_e_projs[li].slice(f32);
+                const ep_all = host_e_projs[li];
                 for (0..n_e) |ei| {
                     const s = edge_src[ei];
                     const d = edge_dst[ei];
@@ -957,7 +968,7 @@ pub const MiniMol = struct {
             try lb.layerNormW(b_out, l.norm_w, l.norm_b, b_out, n_v, d_out, 1e-5);
             if (li < self.num_layers - 1) lb.gelu(b_out, n_v * d_out);
             try lb.commitAndWait();
-            @memcpy(feat_cur[0 .. n_v * d_out], b_out.slice(f32)[0 .. n_v * d_out]);
+            try lb.downloadF32(b_out, feat_cur[0 .. n_v * d_out]);
 
             if (li < self.num_layers - 1) {
                 if (has_prev) ops.addInplace(feat_cur[0 .. n_v * d_out], feat_prev[0 .. n_v * d_out]);

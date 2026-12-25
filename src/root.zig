@@ -4,6 +4,8 @@
 
 pub const safetensors = @import("safetensors.zig");
 pub const metal = @import("metal.zig");
+pub const cuda = @import("cuda.zig");
+pub const gpu = @import("gpu.zig");
 pub const ops = @import("ops.zig");
 pub const npy = @import("npy.zig");
 pub const featurize = @import("featurize.zig");
@@ -23,6 +25,7 @@ pub const monroe_tables = @import("monroe_tables.zig");
 test {
     _ = npy;
     _ = ops;
+    _ = cuda;
     _ = tokenizer;
     _ = featurize;
 }

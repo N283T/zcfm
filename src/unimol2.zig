@@ -458,7 +458,7 @@ pub const UniMol2 = struct {
             }
         }
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeMetal(mctx, allocator, x_init, pair_init, gbf_feat, n_atoms, seq, pool, out);
         }
 
@@ -625,7 +625,7 @@ pub const UniMol2 = struct {
 
     fn encodeMetal(
         self: *const UniMol2,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         x_init: []const f32,
         pair_init_host: []f32,
@@ -659,7 +659,7 @@ pub const UniMol2 = struct {
             b0.gelu(b_sh, n_pairs_a * k_g);
             try b0.linearW(b_sh, self.se3_l2_w, self.se3_l2_b, b_so, n_pairs_a, pd, k_g, false);
             try b0.commitAndWait();
-            @memcpy(se3_out_host, b_so.slice(f32)[0 .. n_pairs_a * pd]);
+            try b0.downloadF32(b_so, se3_out_host[0 .. n_pairs_a * pd]);
         }
         for (0..n_atoms) |i| {
             for (0..n_atoms) |j| {
@@ -754,7 +754,9 @@ pub const UniMol2 = struct {
         }
 
         try batch.commitAndWait();
-        const x_slice = b_x.slice(f32)[0 .. seq * d];
+        const x_slice = try allocator.alloc(f32, seq * d);
+        defer allocator.free(x_slice);
+        try batch.downloadF32(b_x, x_slice);
         switch (pool) {
             .cls => @memcpy(out, x_slice[0..d]),
             .mean => {

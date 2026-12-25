@@ -188,7 +188,7 @@ pub const AdmetAi = struct {
         } else null;
         defer if (ve_host) |b| allocator.free(b);
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.predictBatchMetal(mctx, allocator, &bg, ve_host, offsets, n_mols, n_v, n_e, out);
         }
 
@@ -276,7 +276,7 @@ pub const AdmetAi = struct {
 
     fn predictBatchMetal(
         self: *const AdmetAi,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         bg: *const featurize.BatchGraph,
         ve_host: ?[]const f32,
@@ -286,7 +286,6 @@ pub const AdmetAi = struct {
         n_e: usize,
         out: []f32,
     ) !void {
-        _ = allocator;
         const d_v = self.d_v;
         const d_e = self.d_e;
         const d_h = self.d_h;
@@ -312,7 +311,7 @@ pub const AdmetAi = struct {
         const b_pooled = try batch.scratchF32(n_mols * d_h);
         const b_ffn_h = try batch.scratchF32(n_mols * d_h);
 
-        var clf_bufs: [5]ops.metal.Buffer = undefined;
+        var clf_bufs: [5]ops.gpu.Buffer = undefined;
         for (self.clf_models, 0..) |m, k| {
             clf_bufs[k] = try batch.scratchF32(n_mols * self.n_clf_tasks);
             batch.zeroF32(b_m_v, n_v * d_h);
@@ -339,7 +338,7 @@ pub const AdmetAi = struct {
             batch.sigmoid(clf_bufs[k], n_mols * self.n_clf_tasks);
         }
 
-        var reg_bufs: [5]ops.metal.Buffer = undefined;
+        var reg_bufs: [5]ops.gpu.Buffer = undefined;
         for (self.reg_models, 0..) |m, k| {
             reg_bufs[k] = try batch.scratchF32(n_mols * self.n_reg_tasks);
             batch.zeroF32(b_m_v, n_v * d_h);
@@ -372,19 +371,23 @@ pub const AdmetAi = struct {
 
         const inv_clf: f32 = 1.0 / @as(f32, @floatFromInt(self.clf_models.len));
         const inv_reg: f32 = 1.0 / @as(f32, @floatFromInt(self.reg_models.len));
+        const clf_tmp = try allocator.alloc(f32, n_mols * self.n_clf_tasks);
+        defer allocator.free(clf_tmp);
         for (0..self.clf_models.len) |k| {
-            const s = clf_bufs[k].slice(f32);
+            try batch.downloadF32(clf_bufs[k], clf_tmp);
             for (0..n_mols) |mi| {
                 for (0..self.n_clf_tasks) |ti| {
-                    out[mi * n_tot + ti] += s[mi * self.n_clf_tasks + ti] * inv_clf;
+                    out[mi * n_tot + ti] += clf_tmp[mi * self.n_clf_tasks + ti] * inv_clf;
                 }
             }
         }
+        const reg_tmp = try allocator.alloc(f32, n_mols * self.n_reg_tasks);
+        defer allocator.free(reg_tmp);
         for (0..self.reg_models.len) |k| {
-            const s = reg_bufs[k].slice(f32);
+            try batch.downloadF32(reg_bufs[k], reg_tmp);
             for (0..n_mols) |mi| {
                 for (0..self.n_reg_tasks) |ti| {
-                    out[mi * n_tot + self.n_clf_tasks + ti] += s[mi * self.n_reg_tasks + ti] * inv_reg;
+                    out[mi * n_tot + self.n_clf_tasks + ti] += reg_tmp[mi * self.n_reg_tasks + ti] * inv_reg;
                 }
             }
         }

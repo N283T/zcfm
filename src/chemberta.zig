@@ -201,7 +201,7 @@ pub const Chemberta = struct {
         if (n_b == 0) return;
         const d = self.hidden_size;
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeBatchMetal(mctx, allocator, smiles_list, pool, out);
         }
         for (smiles_list, 0..) |smi, bi| {
@@ -211,7 +211,7 @@ pub const Chemberta = struct {
 
     fn encodeBatchMetal(
         self: *const Chemberta,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         smiles_list: []const []const u8,
         pool: PoolMode,
@@ -288,7 +288,7 @@ pub const Chemberta = struct {
             batch.clsPoolBatch(b_x, b_out, n_b, max_seq, self.num_heads, self.head_dim);
         }
         try batch.commitAndWait();
-        @memcpy(out[0 .. n_b * d], b_out.slice(f32)[0 .. n_b * d]);
+        try batch.downloadF32(b_out, out[0 .. n_b * d]);
     }
 
     /// Run ChemBERTa-77M-MTR 199-task regression head (uses `[CLS]` -> dense -> ReLU -> out_proj -> unscale).
@@ -350,7 +350,7 @@ pub const Chemberta = struct {
         const ffn = self.intermediate_size;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeIdsMetal(mctx, allocator, ids, pool, out, scale);
         }
 
@@ -415,7 +415,7 @@ pub const Chemberta = struct {
 
     fn encodeIdsMetal(
         self: *const Chemberta,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         ids: []const u32,
         pool: PoolMode,
@@ -470,10 +470,10 @@ pub const Chemberta = struct {
             const b_out = try batch.scratchF32(d);
             batch.meanPool(b_x, b_out, seq, d);
             try batch.commitAndWait();
-            @memcpy(out, b_out.slice(f32)[0..d]);
+            try batch.downloadF32(b_out, out[0..d]);
         } else {
             try batch.commitAndWait();
-            @memcpy(out, b_x.slice(f32)[0..d]);
+            try batch.downloadF32(b_x, out[0..d]);
         }
     }
 };

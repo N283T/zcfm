@@ -210,7 +210,7 @@ pub const Molformer = struct {
             }
         }
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeIdsMetal(mctx, allocator, ids, cos_tab, sin_tab, pool, out);
         }
 
@@ -348,7 +348,7 @@ pub const Molformer = struct {
 
     fn encodeIdsMetal(
         self: *const Molformer,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         ids: []const u32,
         cos_tab: []const f32,
@@ -405,10 +405,10 @@ pub const Molformer = struct {
             const b_out = try batch.scratchF32(d);
             batch.meanPool(b_tmp, b_out, seq, d);
             try batch.commitAndWait();
-            @memcpy(out, b_out.slice(f32)[0..d]);
+            try batch.downloadF32(b_out, out[0..d]);
         } else {
             try batch.commitAndWait();
-            @memcpy(out, b_tmp.slice(f32)[0..d]);
+            try batch.downloadF32(b_tmp, out[0..d]);
         }
     }
 };
