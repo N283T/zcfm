@@ -569,7 +569,7 @@ pub const Monroe = struct {
         const n_mols = graphs.len;
         if (n_mols == 0) return;
         const d = self.hidden_dim;
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeGraphsBatchMetal(mctx, allocator, graphs, out);
         }
         for (graphs, 0..) |*g, mi| {
@@ -758,7 +758,7 @@ pub const Monroe = struct {
 
     fn encodeGraphsBatchMetal(
         self: *const Monroe,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         graphs: []const GraphInput,
         out: []f32,
@@ -895,7 +895,7 @@ pub const Monroe = struct {
         batch.gritPoolBatch(b_gate, b_val, b_offs, b_out, n_mols, nh, hd);
 
         try batch.commitAndWait();
-        @memcpy(out[0 .. n_mols * d], b_out.slice(f32)[0 .. n_mols * d]);
+        try batch.downloadF32(b_out, out[0 .. n_mols * d]);
     }
 
     /// Encode a pre-built `GraphInput` (real nodes & edges before virtual node addition).
@@ -907,7 +907,7 @@ pub const Monroe = struct {
         out: []f32,
     ) !void {
         if (out.len != self.hidden_dim) return error.InvalidDim;
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             const arr = [_]GraphInput{g.*};
             return self.encodeGraphsBatchMetal(mctx, allocator, &arr, out);
         }

@@ -1360,6 +1360,11 @@ pub const Batch = struct {
         return b;
     }
 
+    pub fn downloadF32(self: *Batch, src: Buffer, dst: []f32) Error!void {
+        _ = self;
+        if (dst.len > 0) @memcpy(dst, src.slice(f32)[0..dst.len]);
+    }
+
     pub fn weight(self: *Batch, w: []const f32) Error!Buffer {
         return self.ctx.getWeight(w);
     }

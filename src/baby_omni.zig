@@ -217,7 +217,7 @@ pub const BabyOmni = struct {
         const d_e = self.d_e;
         const d_h = self.d_h;
 
-        if (eng.metal_ctx) |*ctx| {
+        if (eng.gpu_ctx) |*ctx| {
             return self.encodeBatchMetal(ctx, allocator, &bg, offsets, n_mols, n_v, n_e, out, out_dim);
         }
 
@@ -330,7 +330,7 @@ pub const BabyOmni = struct {
 
     fn encodeBatchMetal(
         self: *const BabyOmni,
-        ctx: *ops.metal.Context,
+        ctx: *ops.gpu.Context,
         allocator: Allocator,
         bg: *const featurize.BatchGraph,
         offsets: []const u32,
@@ -343,7 +343,7 @@ pub const BabyOmni = struct {
         const d_v = self.d_v;
         const d_e = self.d_e;
         const d_h = self.d_h;
-        const act_kind: ops.metal.ActKind = switch (self.act) {
+        const act_kind: ops.gpu.ActKind = switch (self.act) {
             .relu => .relu,
             .leakyrelu => .leaky_relu,
             .gelu => .gelu,
@@ -441,7 +441,9 @@ pub const BabyOmni = struct {
             const b_out = try batch.scratchF32(n_mols * d_h);
             batch.batchPool(b_hv, b_offs, b_out, n_v, n_mols, d_h, pm);
             try batch.commitAndWait();
-            const pooled = b_out.slice(f32);
+            const pooled = try allocator.alloc(f32, n_mols * d_h);
+            defer allocator.free(pooled);
+            try batch.downloadF32(b_out, pooled);
             for (0..n_mols) |mi| {
                 @memcpy(out[mi * out_dim ..][0..out_dim], pooled[mi * d_h ..][0..out_dim]);
             }
@@ -449,7 +451,9 @@ pub const BabyOmni = struct {
         }
 
         try batch.commitAndWait();
-        const hv_slice = b_hv.slice(f32)[0 .. n_v * d_h];
+        const hv_slice = try allocator.alloc(f32, n_v * d_h);
+        defer allocator.free(hv_slice);
+        try batch.downloadF32(b_hv, hv_slice);
         const z_full = try allocator.alloc(f32, d_h);
         defer allocator.free(z_full);
         var cpu_eng = try ops.Engine.init(allocator, .cpu);

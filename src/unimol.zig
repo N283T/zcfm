@@ -299,7 +299,7 @@ pub const UniMol = struct {
             }
         }
 
-        if (eng.metal_ctx) |*mctx| {
+        if (eng.gpu_ctx) |*mctx| {
             return self.encodeAtomsMetal(mctx, allocator, tokens, gbf_feat, seq, pool, out, scale);
         }
 
@@ -394,7 +394,7 @@ pub const UniMol = struct {
 
     fn encodeAtomsMetal(
         self: *const UniMol,
-        mctx: *ops.metal.Context,
+        mctx: *ops.gpu.Context,
         allocator: Allocator,
         tokens: []const u32,
         gbf_feat: []const f32,
@@ -465,10 +465,10 @@ pub const UniMol = struct {
             const b_out = try batch.scratchF32(d);
             batch.meanPool(b_x_norm, b_out, seq, d);
             try batch.commitAndWait();
-            @memcpy(out, b_out.slice(f32)[0..d]);
+            try batch.downloadF32(b_out, out[0..d]);
         } else {
             try batch.commitAndWait();
-            @memcpy(out, b_x_norm.slice(f32)[0..d]);
+            try batch.downloadF32(b_x_norm, out[0..d]);
         }
     }
 };

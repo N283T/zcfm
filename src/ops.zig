@@ -1,16 +1,20 @@
-//! Multi-threaded SIMD CPU + Apple Metal compute primitives for zcfm.
+//! Multi-threaded SIMD CPU + Apple Metal + NVIDIA CUDA compute primitives for zcfm.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 pub const metal = @import("metal.zig");
+pub const cuda = @import("cuda.zig");
+pub const gpu = @import("gpu.zig");
 
 pub const Vec8 = @Vector(8, f32);
 pub const Vec4 = @Vector(4, f32);
 
 pub const Backend = enum {
+    auto,
     cpu,
     metal,
+    cuda,
 };
 
 // ============================================================================
@@ -60,13 +64,13 @@ fn getAccelerateSgemm() ?CblasSgemmFn {
 }
 
 // ============================================================================
-// Engine (CPU thread pool + optional Metal context)
+// Engine (CPU thread pool + optional Metal/CUDA GPU context)
 // ============================================================================
 
 pub const Engine = struct {
     allocator: Allocator,
     backend: Backend,
-    metal_ctx: ?metal.Context = null,
+    gpu_ctx: ?gpu.Context = null,
     n_threads: usize = 1,
 
     pub fn init(allocator: Allocator, backend: Backend) !Engine {
@@ -75,20 +79,48 @@ pub const Engine = struct {
             .backend = backend,
             .n_threads = @max(@as(usize, 1), @min(std.Thread.getCpuCount() catch 1, 16)),
         };
-        if (backend == .metal) {
-            var diag: metal.Diag = .{};
-            eng.metal_ctx = try metal.Context.open(&diag);
+        switch (backend) {
+            .cpu => {},
+            .metal => {
+                var diag: metal.Diag = .{};
+                eng.gpu_ctx = try gpu.Context.openMetal(&diag);
+            },
+            .cuda => {
+                var diag: cuda.Diag = .{};
+                eng.gpu_ctx = try gpu.Context.openCuda(&diag);
+            },
+            .auto => {
+                if (cuda.enabled) {
+                    var diag: cuda.Diag = .{};
+                    if (gpu.Context.openCuda(&diag)) |ctx| {
+                        eng.gpu_ctx = ctx;
+                        eng.backend = .cuda;
+                    } else |_| {
+                        eng.backend = .cpu;
+                    }
+                } else if (metal.enabled) {
+                    var diag: metal.Diag = .{};
+                    if (gpu.Context.openMetal(&diag)) |ctx| {
+                        eng.gpu_ctx = ctx;
+                        eng.backend = .metal;
+                    } else |_| {
+                        eng.backend = .cpu;
+                    }
+                } else {
+                    eng.backend = .cpu;
+                }
+            },
         }
         return eng;
     }
 
     pub fn deinit(self: *Engine) void {
-        if (self.metal_ctx) |*ctx| ctx.deinit();
+        if (self.gpu_ctx) |*ctx| ctx.deinit();
         self.* = undefined;
     }
 
     pub fn deviceName(self: *const Engine) []const u8 {
-        if (self.metal_ctx) |*ctx| return ctx.name();
+        if (self.gpu_ctx) |*ctx| return ctx.name();
         return switch (builtin.cpu.arch) {
             .aarch64 => "CPU (aarch64 NEON + Accelerate)",
             .x86_64 => "CPU (x86_64 SIMD)",
@@ -109,7 +141,7 @@ pub const Engine = struct {
         accum: bool,
     ) !void {
         if (m == 0 or n == 0 or k == 0) return;
-        if (self.metal_ctx) |*ctx| {
+        if (self.gpu_ctx) |*ctx| {
             return ctx.linearF32(x, w, bias, y, m, n, k, accum);
         }
         linearCpu(x, w, bias, y, m, n, k, accum);

@@ -113,7 +113,8 @@ fn printUsage() void {
         \\  --weights <path.safetensors>  Override default weights path
         \\  --dim <N>                     Matryoshka prefix dim (baby-omni: 64|128|256|512)
         \\  --pool <mean|cls>             Pooling mode (chemberta/molformer: mean; unimol/unimol2: cls)
-        \\  --cpu | --gpu                 Select compute backend (default: --cpu)
+        \\  --device <auto|cuda|metal|cpu> Select compute backend (default: cpu)
+        \\  --cpu | --gpu                 Shorthand for --device cpu / native GPU
         \\  --batch-size <N>              Batch size for batched encoders/predictors (default: 256)
         \\  --seed <N>                    Conformer seed for SMILES -> 3D (default: 42)
         \\
@@ -156,7 +157,25 @@ fn cmdDoctor(allocator: Allocator, io: std.Io, env_home: ?[]const u8) !void {
     } else |err| {
         std.debug.print("  Metal backend: unavailable ({s}: {s})\n", .{ @errorName(err), diag.message() });
     }
+    var cuda_diag: zcfm.cuda.Diag = .{};
+    if (zcfm.cuda.Context.open(&cuda_diag)) |ctx_val| {
+        var ctx = ctx_val;
+        defer ctx.deinit();
+        std.debug.print("  CUDA backend:  OK ({s})\n", .{ctx.name()});
+    } else |err| {
+        std.debug.print("  CUDA backend:  unavailable ({s}: {s})\n", .{ @errorName(err), cuda_diag.message() });
+    }
     try cmdList(io, env_home, allocator);
+}
+
+fn parseDevice(s: []const u8) !zcfm.ops.Backend {
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "cpu")) return .cpu;
+    if (std.mem.eql(u8, s, "metal")) return .metal;
+    if (std.mem.eql(u8, s, "cuda")) return .cuda;
+    if (std.mem.eql(u8, s, "gpu")) return if (zcfm.cuda.enabled) .cuda else .metal;
+    std.debug.print("Unknown device: {s} (expected auto|cuda|metal|cpu)\n", .{s});
+    return error.InvalidArguments;
 }
 
 fn cmdEncode(
@@ -196,10 +215,13 @@ fn cmdEncode(
         } else if (std.mem.eql(u8, a, "--pool") and i + 1 < args.len) {
             i += 1;
             pool_str = args[i];
+        } else if (std.mem.eql(u8, a, "--device") and i + 1 < args.len) {
+            i += 1;
+            backend = try parseDevice(args[i]);
         } else if (std.mem.eql(u8, a, "--cpu")) {
             backend = .cpu;
         } else if (std.mem.eql(u8, a, "--gpu")) {
-            backend = .metal;
+            backend = if (zcfm.cuda.enabled) .cuda else .metal;
         } else if (std.mem.eql(u8, a, "--batch-size") and i + 1 < args.len) {
             i += 1;
             batch_size = try std.fmt.parseInt(usize, args[i], 10);
@@ -472,7 +494,7 @@ fn cmdEncode(
         try zcfm.npy.writeNpyF32(allocator, io, out_file, emb.items, n_rows, out_dim);
     }
     const ms: f64 = @as(f64, @floatFromInt(elapsed.raw.nanoseconds)) / 1e6;
-    std.debug.print("Encoded {d} x {d} ({s}, {s}) in {d:.2} ms -> {s}\n", .{ n_rows, out_dim, @tagName(kind), @tagName(backend), ms, out_file });
+    std.debug.print("Encoded {d} x {d} ({s}, {s}) in {d:.2} ms -> {s}\n", .{ n_rows, out_dim, @tagName(kind), @tagName(eng.backend), ms, out_file });
 
     if (is_sdf) {
         for (ids_list.items) |s| allocator.free(s);
@@ -507,10 +529,13 @@ fn cmdPredict(
         } else if (std.mem.eql(u8, a, "--weights") and i + 1 < args.len) {
             i += 1;
             weights_override = args[i];
+        } else if (std.mem.eql(u8, a, "--device") and i + 1 < args.len) {
+            i += 1;
+            backend = try parseDevice(args[i]);
         } else if (std.mem.eql(u8, a, "--cpu")) {
             backend = .cpu;
         } else if (std.mem.eql(u8, a, "--gpu")) {
-            backend = .metal;
+            backend = if (zcfm.cuda.enabled) .cuda else .metal;
         } else if (std.mem.eql(u8, a, "--batch-size") and i + 1 < args.len) {
             i += 1;
             batch_size = try std.fmt.parseInt(usize, args[i], 10);
@@ -582,7 +607,7 @@ fn cmdPredict(
             try zcfm.npy.writeNpyF32(allocator, io, out_file, preds, n, n_tasks);
         }
         const ms: f64 = @as(f64, @floatFromInt(elapsed.raw.nanoseconds)) / 1e6;
-        std.debug.print("Predicted {d} x {d} (chemberta-mtr, {s}) in {d:.2} ms -> {s}\n", .{ n, n_tasks, @tagName(backend), ms, out_file });
+        std.debug.print("Predicted {d} x {d} (chemberta-mtr, {s}) in {d:.2} ms -> {s}\n", .{ n, n_tasks, @tagName(eng.backend), ms, out_file });
     } else {
         var model = try zcfm.admet_ai.AdmetAi.load(allocator, weights_path);
         defer model.deinit();
@@ -602,7 +627,7 @@ fn cmdPredict(
             try zcfm.npy.writeNpyF32(allocator, io, out_file, preds, n, n_tasks);
         }
         const ms: f64 = @as(f64, @floatFromInt(elapsed.raw.nanoseconds)) / 1e6;
-        std.debug.print("Predicted {d} x {d} (admet-ai, {s}) in {d:.2} ms -> {s}\n", .{ n, n_tasks, @tagName(backend), ms, out_file });
+        std.debug.print("Predicted {d} x {d} (admet-ai, {s}) in {d:.2} ms -> {s}\n", .{ n, n_tasks, @tagName(eng.backend), ms, out_file });
     }
 }
 
