@@ -25,7 +25,9 @@ pub const monroe_tables = @import("monroe_tables.zig");
 test {
     _ = npy;
     _ = ops;
+    _ = metal;
     _ = cuda;
     _ = tokenizer;
     _ = featurize;
+    _ = baby_omni;
 }

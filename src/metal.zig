@@ -2064,6 +2064,8 @@ pub const Context = struct {
     scratch_slabs: std.ArrayList(Buffer) = .empty,
     slab_idx: usize = 0,
     slab_off: usize = 0,
+    large_scratch: std.ArrayList(Buffer) = .empty,
+    large_used: usize = 0,
     dummy_buf: Buffer = undefined,
 
     pub fn open(diag: *Diag) Error!Context {
@@ -2193,6 +2195,8 @@ pub const Context = struct {
         self.clearWeightCache();
         for (self.scratch_slabs.items) |b| b.deinit();
         self.scratch_slabs.deinit(self.allocator);
+        for (self.large_scratch.items) |b| b.deinit();
+        self.large_scratch.deinit(self.allocator);
         self.dummy_buf.deinit();
         self.gemm_nt_sg.deinit();
         self.gemm_nt.deinit();
@@ -2317,10 +2321,44 @@ pub const Context = struct {
     pub fn resetScratch(self: *Context) void {
         self.slab_idx = 0;
         self.slab_off = 0;
+        self.large_used = 0;
     }
 
     pub fn acquireScratch(self: *Context, raw_bytes: usize) Error!Buffer {
         const aligned = (raw_bytes + 255) & ~@as(usize, 255);
+        const min_slab: usize = 64 * 1024 * 1024;
+        if (aligned > min_slab) {
+            // Reuse an existing oversized buffer from a completed batch if one is large enough,
+            // or replace an undersized slot in-place so oversized allocations never leak monotonically.
+            for (self.large_used..self.large_scratch.items.len) |j| {
+                const buf = self.large_scratch.items[j];
+                if (buf.len >= aligned) {
+                    if (j != self.large_used) {
+                        const tmp = self.large_scratch.items[self.large_used];
+                        self.large_scratch.items[self.large_used] = buf;
+                        self.large_scratch.items[j] = tmp;
+                    }
+                    self.large_used += 1;
+                    return buf.sub(0, aligned);
+                }
+            }
+            var diag: Diag = .{};
+            const gran: usize = 16 * 1024 * 1024;
+            const rounded = ((aligned + gran - 1) / gran) * gran;
+            const alloc_len = @min(rounded, self.max_buffer);
+            const final_len = if (alloc_len < aligned) aligned else alloc_len;
+            const new_buf = try self.bufferUninit(final_len, &diag);
+            errdefer new_buf.deinit();
+            if (self.large_used < self.large_scratch.items.len) {
+                self.large_scratch.items[self.large_used].deinit();
+                self.large_scratch.items[self.large_used] = new_buf;
+            } else {
+                self.large_scratch.append(self.allocator, new_buf) catch return error.GpuOutOfMemory;
+            }
+            self.large_used += 1;
+            return new_buf.sub(0, aligned);
+        }
+
         while (self.slab_idx < self.scratch_slabs.items.len) {
             const slab = self.scratch_slabs.items[self.slab_idx];
             if (self.slab_off + aligned <= slab.len) {
@@ -2332,9 +2370,7 @@ pub const Context = struct {
             self.slab_off = 0;
         }
         var diag: Diag = .{};
-        const min_slab: usize = 64 * 1024 * 1024;
-        const alloc_len = @max(min_slab, aligned);
-        const new_slab = try self.bufferUninit(alloc_len, &diag);
+        const new_slab = try self.bufferUninit(min_slab, &diag);
         errdefer new_slab.deinit();
         self.scratch_slabs.append(self.allocator, new_slab) catch return error.GpuOutOfMemory;
         self.slab_idx = self.scratch_slabs.items.len - 1;
@@ -2389,3 +2425,24 @@ pub const Context = struct {
         @memcpy(y[0 .. m * n], by.slice(f32)[0 .. m * n]);
     }
 };
+
+test "metal scratch arena bounds slabs and oversized allocations across batches" {
+    if (comptime !enabled) return;
+    var diag: Diag = .{};
+    var ctx = Context.openWithAllocator(std.testing.allocator, &diag) catch |err| {
+        if (err == error.MetalUnavailable) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    // Repeated batches with regular + growing oversized allocations should keep
+    // both `scratch_slabs` and `large_scratch` strictly bounded.
+    for (0..8) |iter| {
+        ctx.resetScratch();
+        _ = try ctx.acquireScratch(1024 * 1024);
+        _ = try ctx.acquireScratch((68 + iter * 4) * 1024 * 1024);
+        _ = try ctx.acquireScratch((70 + iter * 4) * 1024 * 1024);
+    }
+    try std.testing.expectEqual(@as(usize, 1), ctx.scratch_slabs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), ctx.large_scratch.items.len);
+}
