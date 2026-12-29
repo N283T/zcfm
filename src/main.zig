@@ -3,6 +3,7 @@
 //! Commands:
 //!   zcfm encode  --model baby-omni|chemeleon|minimol|chemberta|molformer|unimol|unimol2|monroe \
 //!                --input <smiles.txt|mols.sdf> --out <out.npy|out.csv> \
+//!                [--level mol|atom] [--offsets-out <offsets.npy>] \
 //!                [--weights <path.safetensors>] [--dim N] [--pool mean|cls] \
 //!                [--cpu|--gpu] [--batch-size N] [--seed N]
 //!   zcfm predict --model chemberta-mtr|admet-ai \
@@ -80,8 +81,28 @@ fn defaultWeightsPath(allocator: Allocator, io: std.Io, kind: ModelKind, env_hom
     return defaultWeightsPathForFile(allocator, io, kind.defaultFilename(), env_home);
 }
 
+const EncodeLevel = enum {
+    mol,
+    atom,
+
+    fn parse(s: []const u8) ?EncodeLevel {
+        if (std.mem.eql(u8, s, "mol")) return .mol;
+        if (std.mem.eql(u8, s, "atom")) return .atom;
+        return null;
+    }
+};
+
+fn defaultOffsetsPath(allocator: Allocator, out_path: []const u8) ![]u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, out_path, '/');
+    const base_start: usize = if (slash) |s| s + 1 else 0;
+    const base = out_path[base_start..];
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+    const stem_end: usize = if (dot) |d| (if (d > 0) base_start + d else out_path.len) else out_path.len;
+    return std.fmt.allocPrint(allocator, "{s}_offsets.npy", .{out_path[0..stem_end]});
+}
+
 fn readSmilesLines(allocator: Allocator, io: std.Io, path: []const u8) !struct { items: [][]u8, raw: []u8 } {
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024 * 1024));
     errdefer allocator.free(raw);
     var items: std.ArrayList([]u8) = .empty;
     errdefer items.deinit(allocator);
@@ -110,6 +131,8 @@ fn printUsage() void {
         \\Encode models:  baby-omni, chemeleon, minimol, chemberta, molformer, unimol, unimol2, monroe
         \\Predict models: chemberta-mtr (199 tasks), admet-ai (41 TDC endpoints)
         \\Options:
+        \\  --level <mol|atom>            Embedding level (default: mol; atom supported for baby-omni, chemeleon)
+        \\  --offsets-out <path.npy>      CSR int64 offsets output for --level atom (default: <out_stem>_offsets.npy)
         \\  --weights <path.safetensors>  Override default weights path
         \\  --dim <N>                     Matryoshka prefix dim (baby-omni: 64|128|256|512)
         \\  --pool <mean|cls>             Pooling mode (chemberta/molformer: mean; unimol/unimol2: cls)
@@ -187,6 +210,8 @@ fn cmdEncode(
     var model_str: ?[]const u8 = null;
     var input_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
+    var offsets_out_opt: ?[]const u8 = null;
+    var level: EncodeLevel = .mol;
     var weights_override: ?[]const u8 = null;
     var dim_opt: ?usize = null;
     var pool_str: ?[]const u8 = null;
@@ -206,6 +231,15 @@ fn cmdEncode(
         } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
             i += 1;
             out_path = args[i];
+        } else if (std.mem.eql(u8, a, "--level") and i + 1 < args.len) {
+            i += 1;
+            level = EncodeLevel.parse(args[i]) orelse {
+                std.debug.print("Unknown --level: {s} (expected mol|atom)\n", .{args[i]});
+                return error.InvalidArguments;
+            };
+        } else if (std.mem.eql(u8, a, "--offsets-out") and i + 1 < args.len) {
+            i += 1;
+            offsets_out_opt = args[i];
         } else if (std.mem.eql(u8, a, "--weights") and i + 1 < args.len) {
             i += 1;
             weights_override = args[i];
@@ -238,6 +272,26 @@ fn cmdEncode(
     const kind = ModelKind.parse(model_str orelse return error.MissingModel) orelse return error.UnknownModel;
     const in_file = input_path orelse return error.MissingInput;
     const out_file = out_path orelse return error.MissingOutput;
+    const is_sdf = std.mem.endsWith(u8, in_file, ".sdf") or std.mem.endsWith(u8, in_file, ".mol");
+    const is_csv = std.mem.endsWith(u8, out_file, ".csv");
+
+    if (level == .atom) {
+        if (kind != .baby_omni and kind != .chemeleon) {
+            std.debug.print("--level atom is supported only for baby-omni and chemeleon (got {s})\n", .{@tagName(kind)});
+            return error.UnsupportedEncodeLevel;
+        }
+        if (is_sdf) {
+            std.debug.print("--level atom requires SMILES input (got {s})\n", .{in_file});
+            return error.UnsupportedInputFormat;
+        }
+        if (is_csv) {
+            std.debug.print("--level atom requires a .npy output path (got {s})\n", .{out_file});
+            return error.UnsupportedOutputFormat;
+        }
+    } else if (offsets_out_opt != null) {
+        std.debug.print("--offsets-out is only valid with --level atom\n", .{});
+        return error.InvalidArguments;
+    }
 
     const weights_path = if (weights_override) |w|
         try allocator.dupe(u8, w)
@@ -248,7 +302,95 @@ fn cmdEncode(
     var eng = try zcfm.ops.Engine.init(allocator, backend);
     defer eng.deinit();
 
-    const is_sdf = std.mem.endsWith(u8, in_file, ".sdf") or std.mem.endsWith(u8, in_file, ".mol");
+    // Streaming path for baby-omni / chemeleon (.npy output, both --level mol and --level atom)
+    // keeps host RAM strictly O(batch_size) even on 100k-700k SMILES datasets.
+    if ((kind == .baby_omni or kind == .chemeleon) and !is_sdf and !is_csv) {
+        const smi_data = try readSmilesLines(allocator, io, in_file);
+        defer {
+            allocator.free(smi_data.items);
+            allocator.free(smi_data.raw);
+        }
+        const n = smi_data.items.len;
+        const smi_const = try allocator.alloc([]const u8, n);
+        defer allocator.free(smi_const);
+        for (smi_data.items, 0..) |s, si| smi_const[si] = s;
+
+        var model = try zcfm.baby_omni.BabyOmni.load(allocator, weights_path);
+        defer model.deinit();
+        const out_dim = dim_opt orelse model.d_h;
+        if (out_dim == 0 or out_dim > model.d_h) return error.InvalidDim;
+
+        const t0 = std.Io.Clock.Timestamp.now(io, .awake);
+
+        if (level == .atom) {
+            const offsets_path = if (offsets_out_opt) |p|
+                try allocator.dupe(u8, p)
+            else
+                try defaultOffsetsPath(allocator, out_file);
+            defer allocator.free(offsets_path);
+
+            var writer = try zcfm.npy.NpyF32StreamWriter.init(io, out_file, out_dim);
+            defer writer.deinit();
+
+            var all_offsets: std.ArrayList(i64) = .empty;
+            defer all_offsets.deinit(allocator);
+            try all_offsets.ensureTotalCapacity(allocator, n + 1);
+            all_offsets.appendAssumeCapacity(0);
+
+            var total_atoms: i64 = 0;
+            var start: usize = 0;
+            while (start < n) {
+                const end = @min(start + batch_size, n);
+                const nb = end - start;
+                var res = try model.encodeAtomsBatch(&eng, allocator, smi_const[start..end], out_dim);
+                defer res.deinit(allocator);
+                try writer.writeRows(res.embeddings);
+                for (1..nb + 1) |k| {
+                    all_offsets.appendAssumeCapacity(total_atoms + @as(i64, res.offsets[k]));
+                }
+                total_atoms += @intCast(res.n_atoms);
+                start = end;
+            }
+
+            try writer.finish();
+            try zcfm.npy.writeNpyI64(allocator, io, offsets_path, all_offsets.items);
+
+            const elapsed = t0.untilNow(io);
+            const ms: f64 = @as(f64, @floatFromInt(elapsed.raw.nanoseconds)) / 1e6;
+            std.debug.print(
+                "Encoded {d} atoms ({d} mols) x {d} ({s}, {s}, atom) in {d:.2} ms -> {s} (offsets -> {s})\n",
+                .{ total_atoms, n, out_dim, @tagName(kind), @tagName(eng.backend), ms, out_file, offsets_path },
+            );
+            return;
+        } else {
+            var writer = try zcfm.npy.NpyF32StreamWriter.init(io, out_file, out_dim);
+            defer writer.deinit();
+
+            const chunk_cap = @min(batch_size, @max(n, 1));
+            const batch_buf = try allocator.alloc(f32, chunk_cap * out_dim);
+            defer allocator.free(batch_buf);
+
+            var start: usize = 0;
+            while (start < n) {
+                const end = @min(start + batch_size, n);
+                const nb = end - start;
+                const chunk_out = batch_buf[0 .. nb * out_dim];
+                try model.encodeBatch(&eng, allocator, smi_const[start..end], chunk_out, out_dim);
+                try writer.writeRows(chunk_out);
+                start = end;
+            }
+            try writer.finish();
+
+            const elapsed = t0.untilNow(io);
+            const ms: f64 = @as(f64, @floatFromInt(elapsed.raw.nanoseconds)) / 1e6;
+            std.debug.print(
+                "Encoded {d} x {d} ({s}, {s}) in {d:.2} ms -> {s}\n",
+                .{ n, out_dim, @tagName(kind), @tagName(eng.backend), ms, out_file },
+            );
+            return;
+        }
+    }
+
     var ids_list: std.ArrayList([]const u8) = .empty;
     defer ids_list.deinit(allocator);
 
@@ -658,4 +800,26 @@ pub fn main(init: std.process.Init) !void {
         printUsage();
         return error.UnknownCommand;
     }
+}
+
+test "defaultOffsetsPath handles extensions, subdirs, and hidden files" {
+    const alloc = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "atoms.npy", "atoms_offsets.npy" },
+        .{ "/tmp/dir.v1/atoms.npy", "/tmp/dir.v1/atoms_offsets.npy" },
+        .{ "/tmp/dir.v1/atoms", "/tmp/dir.v1/atoms_offsets.npy" },
+        .{ ".hidden", ".hidden_offsets.npy" },
+        .{ "a/b/.hidden.npy", "a/b/.hidden_offsets.npy" },
+    };
+    for (cases) |c| {
+        const got = try defaultOffsetsPath(alloc, c[0]);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "EncodeLevel parse" {
+    try std.testing.expectEqual(EncodeLevel.mol, EncodeLevel.parse("mol").?);
+    try std.testing.expectEqual(EncodeLevel.atom, EncodeLevel.parse("atom").?);
+    try std.testing.expectEqual(@as(?EncodeLevel, null), EncodeLevel.parse("bond"));
 }

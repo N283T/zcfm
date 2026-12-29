@@ -68,6 +68,11 @@ zcfm encode --model unimol    --input mols.sdf                --out out.npy --po
 zcfm encode --model unimol2   --input mols.sdf                --out out.npy --pool cls  --gpu
 zcfm encode --model monroe    --input mols.sdf                --out out.csv --gpu
 
+# Export pre-readout contextualized atom-level embeddings ([total_atoms, d_h] float32 .npy)
+# plus int64 CSR molecule offsets ([N+1], default <out_stem>_offsets.npy)
+zcfm encode --model baby-omni --level atom --input tests/oracle_smiles.txt --out atoms.npy --gpu
+zcfm encode --model chemeleon --level atom --input tests/oracle_smiles.txt --out atoms.npy --offsets-out offsets.npy --gpu
+
 # Predict physicochemical properties / ADMET endpoints directly
 zcfm predict --model chemberta-mtr --input tests/oracle_smiles.txt --out mtr.csv --gpu
 zcfm predict --model admet-ai      --input tests/oracle_smiles.txt --out admet.csv --gpu
